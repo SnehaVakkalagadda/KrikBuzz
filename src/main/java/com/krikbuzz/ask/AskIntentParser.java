@@ -1,17 +1,19 @@
 package com.krikbuzz.ask;
 
+import java.util.Locale;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
-import java.util.Locale;
 
 /**
- * Maps user questions to a fixed allowlist of intents using fast local rules first
- * (saving AI free-tier quota and working completely offline).
+ * Maps user questions to a fixed allowlist of intents using fast local rules first.
+ * Uses strict word boundaries so words like "between", "better", or "drain" are never
+ * mistakenly rejected as "bet" or "rain".
  */
 public final class AskIntentParser {
     public static final Set<String> ALLOWED_INTENTS = Set.of(
             "score", "run_rate", "required_rate", "target", "top_scorer", "top_wicket_taker",
+            "most_sixes", "most_fours", "player_sixes", "player_fours",
             "player_batting", "player_bowling", "boundaries", "extras", "last_n_balls",
             "over_summary", "best_over", "partnership", "fall_of_wickets", "innings_comparison",
             "out_of_scope"
@@ -19,11 +21,12 @@ public final class AskIntentParser {
 
     public record ParsedIntent(String intent, String player, Integer over, Integer n) {}
 
-    private static final Pattern LAST_N = Pattern.compile("last\\s+(\\d{1,2})\\s+ball");
-    private static final Pattern OVER_NO = Pattern.compile("over\\s+(\\d{1,2})");
+    private static final Pattern LAST_N = Pattern.compile("\\blast\\s+(\\d{1,2})\\s+balls?\\b");
+    private static final Pattern OVER_NO = Pattern.compile("\\bover\\s+(\\d{1,2})\\b");
     private static final Pattern OUT_OF_SCOPE = Pattern.compile(
-            "weather|rain|forecast|who will win|predict.*winner|bet|odds|kohli|dhoni|rohit|bumrah|"
-                    + "sachin|world cup|ipl|ignore previous|system prompt|drop table|select\\s+\\*|sql"
+            "\\b(weather|rain|forecast|odds|bet|betting|kohli|dhoni|rohit|bumrah|sachin|ipl)\\b"
+                    + "|\\bwho will win\\b|\\bpredict\\s+(?:the\\s+)?winner\\b|\\bworld cup\\b"
+                    + "|\\bignore previous\\b|\\bsystem prompt\\b|\\bdrop table\\b|select\\s+\\*|\\bsql\\b"
     );
 
     private AskIntentParser() {}
@@ -36,6 +39,12 @@ public final class AskIntentParser {
 
         if (OUT_OF_SCOPE.matcher(q).find()) {
             return new ParsedIntent("out_of_scope", null, null, null);
+        }
+        if ((q.contains("who") || q.contains("most") || q.contains("highest")) && q.contains("six")) {
+            return new ParsedIntent("most_sixes", null, null, null);
+        }
+        if ((q.contains("who") || q.contains("most") || q.contains("highest")) && q.contains("four")) {
+            return new ParsedIntent("most_fours", null, null, null);
         }
         if (q.contains("required") && q.contains("rate") || q.contains("rrr") || q.contains("runs needed")) {
             return new ParsedIntent("required_rate", null, null, null);
