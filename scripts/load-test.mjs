@@ -111,8 +111,9 @@ async function main() {
       c.errors++;
     });
 
-    ws.addEventListener("close", () => {
+    ws.addEventListener("close", (evt) => {
       activeSockets.delete(ws);
+      c.closes.push(`${evt.code}:${evt.reason || ""}`);
       if (!stopped && c.shouldReconnect) {
         c.shouldReconnect = false;
         const rewind = Math.max(startSeq, c.lastSeq - REWIND_BALLS);
@@ -139,6 +140,7 @@ async function main() {
       orderErrors: 0,
       errors: 0,
       connects: 0,
+      closes: [],
       inReconnectGroup: false,
       shouldReconnect: false,
       isLivePhase: true,
@@ -179,6 +181,7 @@ async function main() {
   let totalErrors = 0;
   let neverConnected = 0;
   let totalBallsReceived = 0;
+  const missingDetails = [];
 
   for (const c of stats) {
     if (c.connects === 0) {
@@ -196,10 +199,24 @@ async function main() {
     totalBallsReceived += c.seen.size;
 
     if (endSeq > startSeq) {
+      const clientMissing = [];
       for (let seq = startSeq + 1; seq < endSeq; seq++) {
         if (!c.seen.has(seq)) {
           totalMissing++;
+          clientMissing.push(seq);
         }
+      }
+      if (clientMissing.length > 0 && missingDetails.length < 12) {
+        missingDetails.push({
+          client: c.id,
+          reconnectGroup: c.inReconnectGroup,
+          connects: c.connects,
+          closes: c.closes,
+          received: c.seen.size,
+          missingCount: clientMissing.length,
+          firstMissing: clientMissing[0],
+          lastMissing: clientMissing[clientMissing.length - 1]
+        });
       }
     }
   }
@@ -241,7 +258,8 @@ async function main() {
       max: Math.round(maxDelay)
     },
     passed: failures.length === 0,
-    failures
+    failures,
+    missingSample: missingDetails
   };
 
   console.log("\n=== LOAD TEST REPORT ===");

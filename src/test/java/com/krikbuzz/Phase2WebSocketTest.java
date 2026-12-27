@@ -38,6 +38,9 @@ class Phase2WebSocketTest {
     private MatchService matchService;
 
     @Autowired
+    private com.krikbuzz.realtime.MatchWebSocketHub hub;
+
+    @Autowired
     private ObjectMapper objectMapper;
 
     @Test
@@ -97,6 +100,8 @@ class Phase2WebSocketTest {
         WebSocket ws = wsFuture.get(5, TimeUnit.SECONDS);
         bowling.get(5, TimeUnit.SECONDS);
         allReceived.get(5, TimeUnit.SECONDS);
+        hub.flushPresence();
+        Thread.sleep(100);
         ws.sendClose(WebSocket.NORMAL_CLOSURE, "done").get(2, TimeUnit.SECONDS);
 
         // Verify strictly ascending, no gaps, no duplicates.

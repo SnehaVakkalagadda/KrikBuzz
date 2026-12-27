@@ -50,6 +50,7 @@ public class MatchWebSocketHub implements BallEventListener {
     private final ObjectMapper objectMapper;
     private final ConcurrentHashMap<String, Set<ClientSession>> matchSessions = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, ClientSession> bySessionId = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Boolean> dirtyPresence = new ConcurrentHashMap<>();
 
     private final ExecutorService senderPool = Executors.newFixedThreadPool(4, r -> {
         Thread t = new Thread(r, "ws-sender");
@@ -166,21 +167,32 @@ public class MatchWebSocketHub implements BallEventListener {
     }
 
     public void broadcastPresence(String matchId) {
-        int viewers = viewerCount(matchId);
-        // Non-ball messages intentionally omit top-level "seq".
-        broadcastEvent(matchId, Map.of(
-                "type", "presence",
-                "matchId", matchId,
-                "viewers", viewers,
-                "ts", Instant.now().toString()
-        ));
+        // Coalesce rapid join/leave bursts (e.g. 50 simultaneous connects) so we don't send N^2 frames.
+        dirtyPresence.put(matchId, Boolean.TRUE);
+    }
+
+    @Scheduled(fixedRate = 2_000, initialDelay = 2_000)
+    public void flushPresence() {
+        for (String matchId : dirtyPresence.keySet()) {
+            if (dirtyPresence.remove(matchId) == null) {
+                continue;
+            }
+            int viewers = viewerCount(matchId);
+            // Non-ball messages intentionally omit top-level "seq".
+            broadcastEvent(matchId, Map.of(
+                    "type", "presence",
+                    "matchId", matchId,
+                    "viewers", viewers,
+                    "ts", Instant.now().toString()
+            ));
+        }
     }
 
     @Scheduled(fixedRate = 20_000, initialDelay = 20_000)
     public void sendHeartbeats() {
-        PingMessage ping = new PingMessage(ByteBuffer.wrap(new byte[]{1}));
         for (ClientSession client : bySessionId.values()) {
-            client.enqueueFrame(ping);
+            // Allocate a fresh PingMessage/ByteBuffer per client; sharing one across sender threads corrupts position/limit.
+            client.enqueueFrame(new PingMessage(ByteBuffer.wrap(new byte[]{1})));
         }
     }
 
