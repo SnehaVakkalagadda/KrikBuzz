@@ -1,0 +1,12 @@
+.git
+.env
+*.env
+.env.*
+!.env.example
+target/
+frontend/node_modules/
+frontend/dist/
+docs/
+scripts/
+*.md
+.DS_Store

@@ -16,3 +16,11 @@
 10. **JWT secret fallback**: In local dev/tests when `JWT_SECRET` is missing, generate a random ephemeral 256-bit key per startup and log a warning (never log the key). Production should always set `JWT_SECRET` (min 32 bytes) via env.
 11. **Embedded PostgreSQL for tests**: Uses `io.zonky.test:embedded-postgres` with darwin-arm64v8 and linux-amd64 binaries so automated tests run against real PostgreSQL and never touch Supabase.
 12. **Admin seeding**: Seeded only when both `ADMIN_EMAIL` and `ADMIN_PASSWORD` are non-blank, using `ON CONFLICT (email) DO NOTHING` (never overwrites existing users or logs credentials).
+
+## 2026-12-27 — Phase 2 Decisions
+1. **Plain WebSocketHandler (no STOMP/SockJS)**: Registered at `/ws` with `setAllowedOrigins("*")` so external testers and browsers connect cleanly.
+2. **Slow-client isolation**: Each `ClientSession` uses a bounded queue (`MAX_CLIENT_QUEUE = 128`) drained asynchronously on a shared 4-thread pool (`ws-sender`). Only one thread writes to a given session at a time, and overflowing clients are closed (`POLICY_VIOLATION`) so they can reconnect and replay without stalling other viewers.
+3. **SpaForwardController excludes `/api` and `/ws`**: Spring's `RequestMappingHandlerMapping` has higher priority than `WebSocketHandlerMapping`, so the SPA catch-all uses `/{path:(?!api$|ws$)[^\\.]*}` so `/ws` handshakes always reach `MatchWebSocketHandler`.
+4. **Native WebSocket load test**: `scripts/load-test.mjs` uses Node 22's built-in `WebSocket` (zero extra npm deps) and corrects clock skew using the server's HTTP `Date` header on `/api/health`.
+5. **512 MB RAM Docker tuning**: Multi-stage Dockerfile (`node:22-alpine` -> `maven:3.9-eclipse-temurin-21` -> `eclipse-temurin:21-jre-alpine`) runs as non-root with `-XX:MaxRAMPercentage=65.0 -XX:+UseSerialGC -Xss256k`, binding to `${PORT:-8080}`.
+
