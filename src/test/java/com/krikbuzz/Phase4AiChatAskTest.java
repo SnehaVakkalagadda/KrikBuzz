@@ -67,7 +67,7 @@ class Phase4AiChatAskTest {
     void moderationBlocksEnglishAndHinglishEvasionButAllowsCricketPhrases() {
         LlmClient disabledLlm = new LlmClient() {
             @Override public boolean isConfigured() { return false; }
-            @Override public Optional<String> generate(String f, String s, String u, int t) { return Optional.empty(); }
+            @Override public Optional<String> generate(String f, String s, String u, int t, int m) { return Optional.empty(); }
         };
         ChatModerationService mod = new ChatModerationService(disabledLlm, objectMapper);
 

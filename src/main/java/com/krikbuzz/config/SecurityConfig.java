@@ -48,7 +48,7 @@ public class SecurityConfig {
                         .requestMatchers(HttpMethod.POST, "/api/auth/signup", "/api/auth/login").permitAll()
                         .requestMatchers(HttpMethod.GET, "/api/matches", "/api/matches/*").permitAll()
                         .requestMatchers(HttpMethod.GET, "/api/matches/*/balls", "/api/matches/*/leaderboard", "/api/matches/*/chat").permitAll()
-                        .requestMatchers(HttpMethod.GET, "/api/matches/*/scorecard", "/api/matches/*/summary").permitAll()
+                        .requestMatchers(HttpMethod.GET, "/api/matches/*/scorecard", "/api/matches/*/summary", "/api/matches/*/commentary-stats").permitAll()
                         .requestMatchers(HttpMethod.POST, "/api/matches/*/simulate").hasRole("ADMIN")
                         .requestMatchers("/api/matches/*/predictions", "/api/matches/*/chat", "/api/matches/*/ask").authenticated()
                         .requestMatchers("/api/**").authenticated()

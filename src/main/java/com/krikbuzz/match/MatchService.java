@@ -37,6 +37,11 @@ public class MatchService implements ApplicationRunner {
     private final Random rng = new Random();
     private final List<BallEventListener> listeners = new CopyOnWriteArrayList<>();
     private final ConcurrentHashMap<String, BroadcastState> broadcastStates = new ConcurrentHashMap<>();
+    private volatile java.util.function.UnaryOperator<BallMessage> commentaryDecorator = java.util.function.UnaryOperator.identity();
+
+    public void setCommentaryDecorator(java.util.function.UnaryOperator<BallMessage> decorator) {
+        this.commentaryDecorator = decorator == null ? java.util.function.UnaryOperator.identity() : decorator;
+    }
 
     public MatchService(MatchRepository matchRepository, MatchLockRegistry lockRegistry, TransactionTemplate txTemplate) {
         this.matchRepository = matchRepository;
@@ -102,10 +107,17 @@ public class MatchService implements ApplicationRunner {
                 CricketSimulatorEngine.MatchRow current = matchRepository.findByIdForUpdate(matchId)
                         .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "match_not_found", "Unknown match: " + matchId));
                 CricketSimulatorEngine.SimulationStep s = engine.step(current, rng, Instant.now());
-                boolean isLegal = !"wide".equals(s.ball().extraType()) && !"no-ball".equals(s.ball().extraType());
-                matchRepository.insertBall(s.ball(), isLegal);
-                matchRepository.updateMatch(s.nextMatch());
-                return s;
+                BallMessage decorated = commentaryDecorator.apply(s.ball());
+                CricketSimulatorEngine.SimulationStep finalStep = (decorated == s.ball())
+                        ? s
+                        : new CricketSimulatorEngine.SimulationStep(
+                                decorated, s.nextMatch(), s.overEnded(), s.completedOverNo(),
+                                s.completedOverRuns(), s.completedGameNo(), s.completedInnings(),
+                                s.inningsEnded(), s.gameEnded());
+                boolean isLegal = !"wide".equals(finalStep.ball().extraType()) && !"no-ball".equals(finalStep.ball().extraType());
+                matchRepository.insertBall(finalStep.ball(), isLegal);
+                matchRepository.updateMatch(finalStep.nextMatch());
+                return finalStep;
             });
             if (step == null) {
                 throw new IllegalStateException("Simulation step returned null");

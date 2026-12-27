@@ -12,6 +12,7 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -61,7 +62,7 @@ public class DualProviderLlmClient implements LlmClient {
     }
 
     @Override
-    public Optional<String> generate(String feature, String systemPrompt, String userPrompt, int timeoutMs) {
+    public Optional<String> generate(String feature, String systemPrompt, String userPrompt, int timeoutMs, int maxOutputTokens) {
         if (!isConfigured()) {
             return Optional.empty();
         }
@@ -70,27 +71,36 @@ public class DualProviderLlmClient implements LlmClient {
             return Optional.empty();
         }
 
-        int clampedTimeout = Math.max(500, Math.min(timeoutMs, 10_000));
+        int clampedTimeout = Math.max(500, Math.min(timeoutMs, 15_000));
+        int clampedTokens = Math.max(200, Math.min(maxOutputTokens, 4096));
+
         if (!geminiKey().isBlank()) {
-            Optional<String> primary = callGemini(systemPrompt, userPrompt, clampedTimeout);
+            Optional<String> primary = callGemini(systemPrompt, userPrompt, clampedTimeout, clampedTokens, true);
             if (primary.isPresent()) {
                 return primary;
             }
         }
         if (!groqKey().isBlank()) {
-            return callGroq(systemPrompt, userPrompt, clampedTimeout);
+            return callGroq(systemPrompt, userPrompt, clampedTimeout, clampedTokens);
         }
         return Optional.empty();
     }
 
-    private Optional<String> callGemini(String systemPrompt, String userPrompt, int timeoutMs) {
+    private Optional<String> callGemini(String systemPrompt, String userPrompt, int timeoutMs, int maxTokens, boolean includeThinking) {
         try {
             String url = "https://generativelanguage.googleapis.com/v1beta/models/"
                     + geminiModel() + ":generateContent";
+            Map<String, Object> genConfig = new HashMap<>();
+            genConfig.put("temperature", 0.35);
+            genConfig.put("maxOutputTokens", maxTokens);
+            if (includeThinking && geminiModel().contains("3.5")) {
+                // Gemini 3.5 Flash-Lite accepts thinkingLevel=MINIMAL so reasoning tokens don't eat output tokens.
+                genConfig.put("thinkingConfig", Map.of("thinkingLevel", "MINIMAL"));
+            }
             Map<String, Object> body = Map.of(
                     "systemInstruction", Map.of("parts", List.of(Map.of("text", systemPrompt))),
                     "contents", List.of(Map.of("parts", List.of(Map.of("text", userPrompt)))),
-                    "generationConfig", Map.of("temperature", 0.2, "maxOutputTokens", 220)
+                    "generationConfig", genConfig
             );
             String json = objectMapper.writeValueAsString(body);
             HttpRequest req = HttpRequest.newBuilder(URI.create(url))
@@ -101,6 +111,9 @@ public class DualProviderLlmClient implements LlmClient {
                     .build();
 
             HttpResponse<String> res = httpClient.send(req, HttpResponse.BodyHandlers.ofString());
+            if (res.statusCode() == 400 && includeThinking) {
+                return callGemini(systemPrompt, userPrompt, timeoutMs, maxTokens, false);
+            }
             if (res.statusCode() == 429) {
                 log.warn("Gemini rate limited (429); falling back to Groq if configured.");
                 return Optional.empty();
@@ -114,18 +127,22 @@ public class DualProviderLlmClient implements LlmClient {
             if (textNode.isTextual() && !textNode.asText().isBlank()) {
                 return Optional.of(textNode.asText().trim());
             }
+            log.warn("Gemini returned empty text payload (finishReason={})",
+                    root.path("candidates").path(0).path("finishReason").asText("unknown"));
         } catch (Exception ex) {
             log.warn("Gemini request failed: {}", ex.getClass().getSimpleName());
         }
         return Optional.empty();
     }
 
-    private Optional<String> callGroq(String systemPrompt, String userPrompt, int timeoutMs) {
+    private Optional<String> callGroq(String systemPrompt, String userPrompt, int timeoutMs, int maxTokens) {
         try {
+            // Reasoning models (e.g. openai/gpt-oss-20b) consume completion tokens while thinking;
+            // allocate generous max_tokens so content is never truncated empty.
             Map<String, Object> body = Map.of(
                     "model", groqModel(),
-                    "temperature", 0.2,
-                    "max_tokens", 220,
+                    "temperature", 0.35,
+                    "max_tokens", Math.max(800, maxTokens),
                     "messages", List.of(
                             Map.of("role", "system", "content", systemPrompt),
                             Map.of("role", "user", "content", userPrompt)
@@ -149,6 +166,7 @@ public class DualProviderLlmClient implements LlmClient {
             if (content.isTextual() && !content.asText().isBlank()) {
                 return Optional.of(content.asText().trim());
             }
+            log.warn("Groq returned empty content payload.");
         } catch (Exception ex) {
             log.warn("Groq request failed: {}", ex.getClass().getSimpleName());
         }

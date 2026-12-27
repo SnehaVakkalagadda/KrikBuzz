@@ -9,5 +9,9 @@ import java.util.Optional;
 public interface LlmClient {
     boolean isConfigured();
 
-    Optional<String> generate(String feature, String systemPrompt, String userPrompt, int timeoutMs);
+    default Optional<String> generate(String feature, String systemPrompt, String userPrompt, int timeoutMs) {
+        return generate(feature, systemPrompt, userPrompt, timeoutMs, 600);
+    }
+
+    Optional<String> generate(String feature, String systemPrompt, String userPrompt, int timeoutMs, int maxOutputTokens);
 }
