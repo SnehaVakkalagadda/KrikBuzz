@@ -223,7 +223,7 @@ class Phase2RealtimeBugsTest {
 
         // Instance B scheduler has already seen startSeq, and does NOT hold the lease yet.
         AppProperties props = new AppProperties(
-                "test", null, null,
+                "test", null, null, null, null,
                 new AppProperties.Simulator(true, 2500, 10, 48),
                 null
         );

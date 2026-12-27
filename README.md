@@ -1,25 +1,45 @@
 # Krikbuzz Live
 
+**Live URL:** https://krikbuzz-live-z5bp.onrender.com
+
 A real-time T20 cricket match centre built with **Java 21, Spring Boot 3.5.5, PostgreSQL (Supabase), Flyway, plain WebSocket (`WebSocketHandler`), React + Vite + TypeScript**, and guarded AI features (Gemini primary + Groq fallback) with full offline/no-key fallbacks.
 
-- **Live URL**: https://krikbuzz-live-z5bp.onrender.com
-- **Repository**: https://github.com/SnehaVakkalagadda/KrikBuzz
-- **Health check**: `GET` / `HEAD` `https://krikbuzz-live-z5bp.onrender.com/api/health`
-- **Clock sync**: `GET` `https://krikbuzz-live-z5bp.onrender.com/api/time`
+- **Repository:** https://github.com/SnehaVakkalagadda/KrikBuzz
+- **Docs:** [ARCHITECTURE.md](ARCHITECTURE.md) · [PROJECT_CONTEXT.md](PROJECT_CONTEXT.md) · [docs/LIVE_TEST_RESULTS.md](docs/LIVE_TEST_RESULTS.md) · [docs/DECISIONS.md](docs/DECISIONS.md)
+- **Health check:** `GET` / `HEAD` `https://krikbuzz-live-z5bp.onrender.com/api/health`
+- **Clock sync:** `GET` `https://krikbuzz-live-z5bp.onrender.com/api/time`
 
-## Features
-- **Live Match Simulator (M2)**: Continuous T20 match (`demo`: Deccan Hawks vs Coastal Sharks) bowling every 2.5 seconds with monotonic `seq`, `gameNo`, strike rotation, extras (`wide`, `no-ball`, `bye`, `leg-bye`), bowler quotas (4 overs max, no consecutive overs), all-out, chase end, DB lease row for overlapping Render deploys, and 48-hour retention that never deletes the current game.
-- **Gap-Free Realtime WebSocket (M3)**: Plain `WebSocketHandler` at `/ws?matchId=<id>&since=<seq>` (no STOMP, no SockJS), paged DB replay (200 rows/page) with TCP backpressure, lock-free `tryFinishReplay`, immediate close-on-overflow for slow live consumers, fresh per-client `PingMessage` heartbeats, and 2s coalesced presence broadcasts.
-- **JWT Auth & Roles (M1)**: BCrypt passwords, `fan` / `admin` enforcement, signup hardcoded to `fan`, admin seeded from env vars.
-- **Over Predictions & Leaderboard (M4)**: Predict `0-5`, `6-10`, or `11+` runs for unstarted overs; locked immediately on first delivery (even a wide) via shared per-match lock + Postgres `FOR UPDATE`; duplicate `409`; optional `gameNo` for next game; repeatable recovery sweep reconciles orphaned pending predictions; live leaderboard broadcasts.
-- **Moderated Fan Chat (M5)**: Auth → length 1–300 → rolling 5/10s rate limit (`429`) → two-stage English/Hinglish moderation (`422`, single-letter run collapsing + `f**k` masking + optional 2.5s LLM classifier, no-cache on LLM failure) → plain-text XSS-safe rendering.
-- **Budgeted AI Commentary, Innings Summary & Ask the Match (M6, G2)**:
-  - Startup background seeding of ~10 validated `{batter}`/`{bowler}` templates per situation (16 situations, 4 batched calls, skips already-seeded situations).
-  - Live AI commentary upgrade (`ai_live`) for wickets & sixes only when viewers are connected and daily DB budget remains.
-  - `CommentaryGuard` rejects invented numbers and other squad players.
-  - `Ask the Match` uses word-boundary out-of-scope checks, player-first resolution (full name or unambiguous first name), `most_sixes`/`most_fours` naming the player, unknown player polite refusal, and server-formatted parameterized answers (never executes LLM SQL).
-  - `InningsSummaryService` (G2) produces exactly 3 validated highlights when an innings ends, with deterministic template fallback.
-- **Mobile-First PWA UI (M7, Bonus 1 & 2)**: Original night-stadium slate + electric emerald design (360px to desktop), accessible tab navigation, polite `aria-live` announcing wickets/over ends only, `prefers-reduced-motion`, free Web Speech API voice button in Ask, and offline scorecard snapshot with `"Last updated"` timestamp.
+## Test Logins (Public Demo Accounts)
+These are public demo accounts seeded only if absent from environment variables (`DEMO_FAN_*`, `DEMO_ADMIN_*`):
+
+| Role | Email | Password |
+| --- | --- | --- |
+| **Fan** | `demo.fan@example.com` | `DemoFan@2026` |
+| **Admin** | `demo.admin@example.com` | `DemoAdmin@2026` |
+
+## Feature Status
+| Feature | Status | Proof / Notes |
+| --- | --- | --- |
+| M1 Auth & Roles (BCrypt, JWT, signup=fan, env seeders) | Done | `Phase1ContractTest`, `FinalFixesTest` (demo seeder), live `check-live.mjs` |
+| M2 Simulator & Live Feed (T20, monotonic `seq`, `gameNo`, lease, 48h retention) | Done | `CricketSimulatorEngineTest`, `Phase2RealtimeBugsTest` |
+| M3 Realtime WebSocket (gap-free paged replay, slow-client isolation, heartbeats) | Done | `Phase2WebSocketTest`, `ClientSessionOverflowTest`, 3x live 50-client strict load tests |
+| M4 Predictions & Leaderboard (lock on first wide, unique 409, `gameNo`, recovery sweep) | Done | `Phase3PredictionsTest` (20 concurrent race), `Item5PredictionsTest` |
+| M5 Chat & Moderation (5/10s 429, English/Hinglish filter, `f**k`, no-cache on LLM fail) | Done | `Phase4AiChatAskTest`, `Item3ModerationTest` |
+| M6 Budgeted AI (daily DB caps, commentary library, `CommentaryGuard`, allowlisted Ask) | Done | `Item2CommentaryTest`, `Item4AskMatchTest`, `FinalFixesTest` |
+| M7 Mobile-First Accessible UI (360px–desktop, animations, reduced motion, `aria-live`) | Done | `frontend` Vite build (`77.50 kB` gzipped JS) |
+| G1 Optional Redis Pub/Sub multi-instance fanout | **Not done** | DB `simulator_lease` + polling catch-up handles overlapping deploys instead |
+| G2 AI Innings Summary (exactly 3 validated highlights + fallback + UI) | Done | `Item6SummaryTest`, `FinalFixesTest` (full game both innings), live `/summary` |
+| Bonus 1 Offline PWA Scorecard with "Last updated" time | Done | `manifest.webmanifest`, `sw.js`, `icon.svg`, `localStorage` fallback in `App.tsx` |
+| Bonus 2 Voice "Ask the Match" (Web Speech API) | Done | `AskView.tsx` with typed fallback |
+| Bonus 3 Web Push for wickets (VAPID) | **Not done** | Not implemented |
+
+## AI Usage Log
+| Tool | What it was used for | How it was checked |
+| --- | --- | --- |
+| **Google Antigravity** | Generated backend, frontend, Flyway migrations, tests, scripts, and documentation from prompts in git commit order (setup/M1/M2 → WS hub/M3 → realtime bug fixes → load test & `/api/time` → M4/M5/M6/M7 → G2/PWA → final guards & docs). | Compiled with `mvn test` (embedded PostgreSQL 16.4), `npm run build`, live `check-live.mjs`, and 50-client `load-test.mjs` against Render. |
+| **Claude** | Planning, architecture, prompt drafting, code review, and catching real bugs (replay overflow, broadcast order, chat moderation false positives, wrong AI wicket facts, missing innings 2 summary). | Each reported bug received a regression test before/with its fix and was verified against `mvn test` and the live app. |
+| **Me (Sneha)** | Chose the stack, configured Supabase/Render/UptimeRobot/GitHub accounts and environment variables, pushed commits to deploy, and tested the live application. | Verified live deployment health, database schemas, and interactive UI flows. |
+| **In-app AI (Gemini primary, Groq backup)** | Commentary library seeding, live wicket/six commentary, optional chat moderation, Ask intent classification, and 3-highlight innings summaries under atomic daily DB budgets. | Guarded by `CommentaryGuard` (digits, number words, dismissal wording, `out for N`, squad names), situation-specific library cleanup, exact-3 summary numeric validation, and deterministic template fallbacks. |
 
 ## Local Setup
 1. Copy `.env.example` to `.env` and fill in your Supabase session-pooler credentials (**use `jdbc:postgresql://` format, no `user:pass@`, no brackets**):
@@ -29,7 +49,7 @@ A real-time T20 cricket match centre built with **Java 21, Spring Boot 3.5.5, Po
    DB_PASSWORD=<password>
    DB_SCHEMA=dev
    ```
-   Optional: `JWT_SECRET`, `ADMIN_EMAIL`, `ADMIN_PASSWORD`, `GEMINI_API_KEY`, `GROQ_API_KEY`. The app boots and works cleanly without AI keys.
+   Optional: `JWT_SECRET`, `ADMIN_EMAIL`, `ADMIN_PASSWORD`, `DEMO_FAN_EMAIL`, `DEMO_FAN_PASSWORD`, `DEMO_ADMIN_EMAIL`, `DEMO_ADMIN_PASSWORD`, `GEMINI_API_KEY`, `GROQ_API_KEY`. The app boots and works cleanly without AI keys.
 2. **Dev mode** (two terminals):
    ```bash
    mvn spring-boot:run
@@ -47,7 +67,7 @@ A real-time T20 cricket match centre built with **Java 21, Spring Boot 3.5.5, Po
    Open http://localhost:8080.
 
 ## Environment Variables
-See [.env.example](.env.example): `DB_URL`, `DB_USER`, `DB_PASSWORD`, `DB_SCHEMA` (`dev` locally, `live` on Render), `JWT_SECRET`, `JWT_EXPIRY_MINUTES`, `ADMIN_EMAIL`, `ADMIN_PASSWORD`, `GEMINI_API_KEY`, `GEMINI_MODEL` (default `gemini-3.5-flash-lite`), `GROQ_API_KEY`, `GROQ_MODEL` (default `openai/gpt-oss-20b`), `AI_BUDGET_CHAT` (150), `AI_BUDGET_ASK` (150), `AI_BUDGET_COMMENTARY` (100), `AI_BUDGET_SUMMARY` (50), `PORT`.
+See [.env.example](.env.example): `DB_URL`, `DB_USER`, `DB_PASSWORD`, `DB_SCHEMA` (`dev` locally, `live` on Render), `JWT_SECRET`, `JWT_EXPIRY_MINUTES`, `ADMIN_EMAIL`, `ADMIN_PASSWORD`, `DEMO_FAN_EMAIL`, `DEMO_FAN_PASSWORD`, `DEMO_ADMIN_EMAIL`, `DEMO_ADMIN_PASSWORD`, `GEMINI_API_KEY`, `GEMINI_MODEL` (default `gemini-3.5-flash-lite`), `GROQ_API_KEY`, `GROQ_MODEL` (default `openai/gpt-oss-20b`), `AI_BUDGET_CHAT` (150), `AI_BUDGET_ASK` (150), `AI_BUDGET_COMMENTARY` (100), `AI_BUDGET_SUMMARY` (50), `PORT`.
 
 ## Key Endpoints
 | Method & Path | Auth | Notes |
@@ -75,16 +95,15 @@ See [.env.example](.env.example): `DB_URL`, `DB_USER`, `DB_PASSWORD`, `DB_SCHEMA
   ```bash
   mvn test
   ```
-  Current verified result: **41/41 tests passed** (unit, contract, concurrency, WebSocket 2,000-ball replay, lease handover, overflow, moderation, Ask, predictions recovery, summary validation, final AI/team/library checks).
 - **Live contract & `since=0` check**:
   ```bash
   node scripts/check-live.mjs https://krikbuzz-live-z5bp.onrender.com
   ```
-- **50-client, 60-second WebSocket load test** (strictly fails on missing balls, order errors, unexpected duplicates, never-connected clients, `p95 > 1000 ms`, or `max >= 1000 ms`):
+- **50-client, 60-second WebSocket load test** (fails on missing balls, order errors, unexpected duplicates, never-connected clients, `p95 > 1000 ms`, or `max >= 1000 ms`):
   ```bash
   node scripts/load-test.mjs https://krikbuzz-live-z5bp.onrender.com 50 60 demo
   ```
-  Measured 3 consecutive strict passes on Render Frankfurt free tier (`p50`: 162–169 ms, `p95`: 307–390 ms, `max`: 426–580 ms, `0` missing). Full logs in [docs/LIVE_TEST_RESULTS.md](docs/LIVE_TEST_RESULTS.md).
+  Measured results are recorded in [docs/LIVE_TEST_RESULTS.md](docs/LIVE_TEST_RESULTS.md).
 
 ## Deployment (Render Free, Frankfurt, Docker)
 Single multi-stage [Dockerfile](Dockerfile) (`node:22-alpine` → `maven:3.9-eclipse-temurin-21` → `eclipse-temurin:21-jre-alpine`), non-root, `-XX:MaxRAMPercentage=65.0 -XX:+UseSerialGC -Xss256k`, binds to `${PORT:-8080}`. UptimeRobot pings `/api/health` every 5 minutes.

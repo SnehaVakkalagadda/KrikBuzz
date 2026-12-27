@@ -35,6 +35,14 @@ app:
     email: ${ADMIN_EMAIL:}
     password: ${ADMIN_PASSWORD:}
     name: ${ADMIN_NAME:Krikbuzz Admin}
+  demo-fan:
+    email: ${DEMO_FAN_EMAIL:}
+    password: ${DEMO_FAN_PASSWORD:}
+    name: Demo Fan
+  demo-admin:
+    email: ${DEMO_ADMIN_EMAIL:}
+    password: ${DEMO_ADMIN_PASSWORD:}
+    name: Demo Admin
   simulator:
     enabled: true
     interval-ms: 2500

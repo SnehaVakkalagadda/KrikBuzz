@@ -231,7 +231,7 @@ public class CommentaryService implements BallEventListener, ApplicationRunner {
             case "wide" -> !Pattern.compile("\\b(no-ball|no ball|bye|leg-bye|leg bye|single|two|three|four)\\b").matcher(lower).find();
             case "no_ball" -> !Pattern.compile("\\b(wide|bye|leg-bye|leg bye|four)\\b").matcher(lower).find();
             case "bye" -> !Pattern.compile("\\b(wide|no-ball|no ball|leg-bye|leg bye|four)\\b").matcher(lower).find();
-            case "leg_bye" -> !Pattern.compile("\\b(wide|no-ball|no ball|bye)\\b").matcher(lower).find();
+            case "leg_bye" -> !Pattern.compile("\\b(wide|no-ball|no ball)\\b|(?<!leg[-\\s])\\bbye\\b").matcher(lower).find();
             default -> true;
         };
     }

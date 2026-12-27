@@ -27,19 +27,36 @@ public class AdminSeeder implements ApplicationRunner {
     @Override
     public void run(ApplicationArguments args) {
         AppProperties.Admin admin = properties.admin();
-        if (admin == null || admin.email() == null || admin.email().isBlank()
-                || admin.password() == null || admin.password().isBlank()) {
-            log.info("ADMIN_EMAIL/ADMIN_PASSWORD not set; skipping admin seed.");
-            return;
+        if (admin != null) {
+            seedAccount(admin.email(), admin.password(), admin.name(), "admin", "Admin", "Krikbuzz Admin");
         }
-        String normalizedEmail = admin.email().trim().toLowerCase(Locale.ROOT);
-        String name = (admin.name() == null || admin.name().isBlank()) ? "Krikbuzz Admin" : admin.name().trim();
-        String hash = passwordEncoder.encode(admin.password());
-        boolean inserted = userRepository.insertIfAbsent(normalizedEmail, hash, name, "admin");
+        AppProperties.DemoAccount demoAdmin = properties.demoAdmin();
+        if (demoAdmin != null) {
+            seedAccount(demoAdmin.email(), demoAdmin.password(), demoAdmin.name(), "admin", "Demo admin", "Demo Admin");
+        }
+        AppProperties.DemoAccount demoFan = properties.demoFan();
+        if (demoFan != null) {
+            seedAccount(demoFan.email(), demoFan.password(), demoFan.name(), "fan", "Demo fan", "Demo Fan");
+        }
+    }
+
+    /** Seeds an account idempotently with BCrypt; skips if blank and never logs emails or passwords. */
+    public boolean seedAccount(
+            String email, String password, String name, String role, String label, String defaultName
+    ) {
+        if (email == null || email.isBlank() || password == null || password.isBlank()) {
+            log.info("{} credentials not set; skipping seed.", label);
+            return false;
+        }
+        String normalizedEmail = email.trim().toLowerCase(Locale.ROOT);
+        String finalName = (name == null || name.isBlank()) ? defaultName : name.trim();
+        String hash = passwordEncoder.encode(password);
+        boolean inserted = userRepository.insertIfAbsent(normalizedEmail, hash, finalName, role);
         if (inserted) {
-            log.info("Seeded admin account.");
+            log.info("Seeded {} account.", label);
         } else {
-            log.info("Admin account already exists; leaving unchanged.");
+            log.info("{} account already exists; leaving unchanged.", label);
         }
+        return inserted;
     }
 }

@@ -17,6 +17,9 @@ import java.util.regex.Pattern;
  */
 public final class CommentaryGuard {
     private static final Pattern NUMBER_PATTERN = Pattern.compile("\\b\\d+\\b");
+    private static final Pattern OUT_FOR_RUNS = Pattern.compile(
+            "\\b(?:out|departs?|dismissed|goes|walks?|falls?|removed|gone|bowled|caught|lbw|stumped)\\s+for\\s+(\\d+)\\b"
+    );
 
     private static final Pattern DUCK_OR_ZERO = Pattern.compile("\\b(duck|zero|nought|nil)\\b");
     private static final Pattern FIFTY_WORDS = Pattern.compile("\\b(fifty|half-century|half century)\\b");
@@ -102,9 +105,16 @@ public final class CommentaryGuard {
                 return false;
             }
         } else {
-            // 4. Dismissal wording must match the actual wicket type.
+            // 4. Dismissal wording and "out/departs/dismissed for N" must match actual wicket type & final batter runs.
             if (!dismissalMatches(lower, ball.wicketType())) {
                 return false;
+            }
+            Matcher outFor = OUT_FOR_RUNS.matcher(lower);
+            while (outFor.find()) {
+                int claimed = Integer.parseInt(outFor.group(1));
+                if (batterTotalRuns == null || claimed != batterTotalRuns) {
+                    return false;
+                }
             }
         }
 

@@ -33,6 +33,7 @@ class FinalFixesTest {
     @Autowired private MatchWebSocketHub hub;
     @Autowired private InningsSummaryService summaryService;
     @Autowired private AskMatchService askMatchService;
+    @Autowired private com.krikbuzz.config.AdminSeeder adminSeeder;
     @Autowired private JdbcTemplate jdbc;
     @Autowired private ObjectMapper objectMapper;
 
@@ -132,5 +133,46 @@ class FinalFixesTest {
 
         String kohliAns = askMatchService.answer("demo", "How many runs did Virat Kohli score?");
         assertTrue(kohliAns.toLowerCase().contains("only answer questions"), kohliAns);
+    }
+
+    @Test
+    void runOutForWrongRunsIsRejectedAndLegByeRegexAllowsLegByeOnly() {
+        BallMessage runOut = new BallMessage(
+                "ball", 88, "demo", 1, 1, 10, 4,
+                "Aarav Nair", "Varun Malhotra", 0, 0, null, true, "run out",
+                new BallMessage.Score(80, 4, "9.4", 8.28, null),
+                "WICKET!", "template", Instant.now().toString()
+        );
+        // Batter scored 12 -> "run out for 0", "departs for 0", "dismissed for 0" MUST be rejected
+        assertFalse(CommentaryGuard.isSafeCommentary("Aarav Nair is run out for 0!", runOut, 12, 9));
+        assertFalse(CommentaryGuard.isSafeCommentary("Aarav Nair departs for 0 off Varun Malhotra!", runOut, 12, 9));
+        assertFalse(CommentaryGuard.isSafeCommentary("Aarav Nair dismissed for 0!", runOut, 12, 9));
+        // Real final runs (12) IS accepted
+        assertTrue(CommentaryGuard.isSafeCommentary("Direct hit! Aarav Nair is run out for 12!", runOut, 12, 9));
+
+        // leg_bye library validation allows "leg-bye" / "leg bye", rejects standalone "bye"
+        assertTrue(CommentaryService.isValidLibraryTemplateForSituation("leg_bye", "Off the pads of {batter} and they steal a leg-bye off {bowler}!"));
+        assertTrue(CommentaryService.isValidLibraryTemplateForSituation("leg_bye", "{bowler} catches the pad of {batter} for a quick leg bye."));
+        assertFalse(CommentaryService.isValidLibraryTemplateForSituation("leg_bye", "Through to the keeper, a bye taken by {batter} off {bowler}."));
+    }
+
+    @Test
+    void demoSeederSeedsHashedAccountsOnlyIfAbsentAndSkipsBlank() {
+        assertFalse(adminSeeder.seedAccount("", "secret", "Empty", "fan", "Blank test", "Blank"));
+        assertFalse(adminSeeder.seedAccount("demo-skip@example.com", "", "Empty", "fan", "Blank test", "Blank"));
+
+        String fanEmail = "demo-fan-unit-" + System.nanoTime() + "@example.com";
+        String adminEmail = "demo-admin-unit-" + System.nanoTime() + "@example.com";
+
+        assertTrue(adminSeeder.seedAccount(fanEmail, "DemoFan@2026", "Demo Fan", "fan", "Demo fan", "Demo Fan"));
+        assertFalse(adminSeeder.seedAccount(fanEmail, "OtherPass@2026", "Demo Fan", "fan", "Demo fan", "Demo Fan"));
+        assertTrue(adminSeeder.seedAccount(adminEmail, "DemoAdmin@2026", "Demo Admin", "admin", "Demo admin", "Demo Admin"));
+
+        String fanHash = jdbc.queryForObject("SELECT password_hash FROM app_users WHERE email = ?", String.class, fanEmail);
+        String fanRole = jdbc.queryForObject("SELECT role FROM app_users WHERE email = ?", String.class, fanEmail);
+        String adminRole = jdbc.queryForObject("SELECT role FROM app_users WHERE email = ?", String.class, adminEmail);
+        assertTrue(fanHash != null && fanHash.startsWith("$2"));
+        assertEquals("fan", fanRole);
+        assertEquals("admin", adminRole);
     }
 }
