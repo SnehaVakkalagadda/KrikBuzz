@@ -134,4 +134,17 @@ export interface ChatMessageView {
   createdAt: string;
 }
 
+export interface InningsSummaryView {
+  matchId: string;
+  gameNo: number;
+  innings: number;
+  battingTeam: string;
+  runs: number;
+  wickets: number;
+  overs: string;
+  highlights: string[];
+  source: string;
+  createdAt: string;
+}
+
 export type ConnectionState = "live" | "reconnecting" | "offline";

@@ -1,4 +1,4 @@
-import type { BatterStat, BowlerStat, FallOfWicket, ScorecardResponse } from "../types";
+import type { BatterStat, BowlerStat, FallOfWicket, InningsSummaryView, ScorecardResponse } from "../types";
 
 function formatOversFromBalls(balls: number): string {
   return `${Math.floor(balls / 6)}.${balls % 6}`;
@@ -91,12 +91,43 @@ function FowStrip({ fow }: { fow: FallOfWicket[] }) {
   );
 }
 
-export function ScorecardView({ data }: { data: ScorecardResponse | null }) {
+export function ScorecardView({
+  data,
+  summaries,
+  offlineUpdatedAt
+}: {
+  data: ScorecardResponse | null;
+  summaries: InningsSummaryView[];
+  offlineUpdatedAt: string | null;
+}) {
   if (!data) {
     return <div className="card"><p className="muted">Loading scorecard…</p></div>;
   }
   return (
     <div className="stack">
+      {offlineUpdatedAt && (
+        <div className="ok-box" role="status">
+          Offline snapshot — Last updated {new Date(offlineUpdatedAt).toLocaleString()}
+        </div>
+      )}
+
+      {summaries.length > 0 && (
+        <section className="card">
+          <div className="card-head">
+            <h3>Innings Summary</h3>
+            <span className="source-tag">{summaries[0].source}</span>
+          </div>
+          <p className="muted small">
+            Game #{summaries[0].gameNo}, Innings {summaries[0].innings} — {summaries[0].battingTeam} {summaries[0].runs}/{summaries[0].wickets} ({summaries[0].overs})
+          </p>
+          <ul className="summary-list">
+            {summaries[0].highlights.map((h, i) => (
+              <li key={i}>{h}</li>
+            ))}
+          </ul>
+        </section>
+      )}
+
       <section className="card">
         <div className="card-head">
           <h3>{data.match.battingTeam} — Innings {data.match.innings}</h3>

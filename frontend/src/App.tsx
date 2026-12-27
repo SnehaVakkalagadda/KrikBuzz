@@ -11,6 +11,7 @@ import type {
   AuthUser,
   BallMessage,
   ChatMessageView,
+  InningsSummaryView,
   LeaderboardEntry,
   MatchSummary,
   ScorecardResponse
@@ -58,6 +59,8 @@ export function App() {
   const [matchId, setMatchId] = useState<string>("demo");
   const [match, setMatch] = useState<MatchSummary | null>(null);
   const [scorecard, setScorecard] = useState<ScorecardResponse | null>(null);
+  const [offlineUpdatedAt, setOfflineUpdatedAt] = useState<string | null>(null);
+  const [summaries, setSummaries] = useState<InningsSummaryView[]>([]);
   const [balls, setBalls] = useState<BallMessage[]>([]);
   const [leaderboard, setLeaderboard] = useState<LeaderboardEntry[]>([]);
   const [leaderboardLoading, setLeaderboardLoading] = useState(false);
@@ -81,18 +84,35 @@ export function App() {
         setMatch(snap);
 
         const recentSince = Math.max(0, snap.seq - 24);
-        const [ballsRes, chatRes, lbRes] = await Promise.all([
+        const [ballsRes, chatRes, lbRes, sumRes] = await Promise.all([
           apiFetch<{ balls: BallMessage[] }>(`/api/matches/${snap.id}/balls?since=${recentSince}`),
           apiFetch<{ messages: ChatMessageView[] }>(`/api/matches/${snap.id}/chat`),
-          apiFetch<{ leaderboard: LeaderboardEntry[] }>(`/api/matches/${snap.id}/leaderboard`)
+          apiFetch<{ leaderboard: LeaderboardEntry[] }>(`/api/matches/${snap.id}/leaderboard`),
+          apiFetch<{ summaries: InningsSummaryView[] }>(`/api/matches/${snap.id}/summary`)
         ]);
         if (!active) return;
         setBalls([...ballsRes.balls].reverse());
         setChat(chatRes.messages);
         setLeaderboard(lbRes.leaderboard);
+        setSummaries(sumRes.summaries || []);
         setInitialSeq(snap.seq);
       } catch (err) {
-        if (active) setError(err instanceof Error ? err.message : "Failed to load match");
+        if (!active) return;
+        // Offline PWA fallback: open last saved scorecard clearly labelled with its timestamp.
+        try {
+          const raw = localStorage.getItem("krikbuzz:offlineScorecard");
+          if (raw) {
+            const cached = JSON.parse(raw) as { scorecard: ScorecardResponse; savedAt: string };
+            setScorecard(cached.scorecard);
+            setMatch(cached.scorecard.match);
+            setOfflineUpdatedAt(cached.savedAt);
+            setTab("scorecard");
+            return;
+          }
+        } catch {
+          // ignore
+        }
+        setError(err instanceof Error ? err.message : "Failed to load match");
       }
     }
     load();
@@ -105,6 +125,15 @@ export function App() {
         .then((sc) => {
           setScorecard(sc);
           setMatch(sc.match);
+          setOfflineUpdatedAt(null);
+          try {
+            localStorage.setItem(
+              "krikbuzz:offlineScorecard",
+              JSON.stringify({ scorecard: sc, savedAt: new Date().toISOString() })
+            );
+          } catch {
+            // ignore quota errors
+          }
         })
         .catch(() => {});
     }
@@ -169,6 +198,9 @@ export function App() {
     } else if (msg.type === "chat" && msg.message) {
       const m = msg.message as ChatMessageView;
       setChat((prev) => (prev.some((x) => x.id === m.id) ? prev : [...prev, m].slice(-80)));
+    } else if (msg.type === "summary" && msg.summary) {
+      const s = msg.summary as InningsSummaryView;
+      setSummaries((prev) => [s, ...prev].slice(0, 6));
     }
   }, []);
 
@@ -371,7 +403,13 @@ export function App() {
                 </section>
               )}
 
-              {tab === "scorecard" && <ScorecardView data={scorecard} />}
+              {tab === "scorecard" && (
+                <ScorecardView
+                  data={scorecard}
+                  summaries={summaries}
+                  offlineUpdatedAt={offlineUpdatedAt}
+                />
+              )}
 
               {tab === "predict" && (
                 <PredictView
