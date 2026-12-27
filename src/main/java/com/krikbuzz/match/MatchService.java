@@ -12,6 +12,8 @@ import org.springframework.transaction.support.TransactionTemplate;
 import java.time.Instant;
 import java.util.List;
 import java.util.Random;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -19,6 +21,14 @@ import java.util.concurrent.locks.ReentrantLock;
 public class MatchService implements ApplicationRunner {
     private static final Logger log = LoggerFactory.getLogger(MatchService.class);
     public static final String DEMO_MATCH_ID = "demo";
+    private static final int CATCHUP_PAGE_SIZE = 200;
+
+    private static final class BroadcastState {
+        // Separate lock from matchLock so DB commits enqueue in exact order without waiting on listeners.
+        final ReentrantLock lock = new ReentrantLock(true);
+        final ConcurrentLinkedQueue<CricketSimulatorEngine.SimulationStep> pending = new ConcurrentLinkedQueue<>();
+        long lastBroadcastSeq = -1;
+    }
 
     private final MatchRepository matchRepository;
     private final MatchLockRegistry lockRegistry;
@@ -26,6 +36,7 @@ public class MatchService implements ApplicationRunner {
     private final CricketSimulatorEngine engine = new CricketSimulatorEngine();
     private final Random rng = new Random();
     private final List<BallEventListener> listeners = new CopyOnWriteArrayList<>();
+    private final ConcurrentHashMap<String, BroadcastState> broadcastStates = new ConcurrentHashMap<>();
 
     public MatchService(MatchRepository matchRepository, MatchLockRegistry lockRegistry, TransactionTemplate txTemplate) {
         this.matchRepository = matchRepository;
@@ -82,10 +93,11 @@ public class MatchService implements ApplicationRunner {
 
     public BallMessage bowlOneBall(String matchId) {
         ReentrantLock lock = lockRegistry.lockFor(matchId);
-        lock.lock();
+        BroadcastState bState = broadcastStateFor(matchId);
         CricketSimulatorEngine.SimulationStep step;
+        lock.lock();
         try {
-            // Save ball + update match state atomically; broadcast only AFTER commit completes.
+            // Save ball + update match state atomically; enqueue into FIFO broadcast queue only AFTER commit.
             step = txTemplate.execute(status -> {
                 CricketSimulatorEngine.MatchRow current = matchRepository.findByIdForUpdate(matchId)
                         .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "match_not_found", "Unknown match: " + matchId));
@@ -95,27 +107,105 @@ public class MatchService implements ApplicationRunner {
                 matchRepository.updateMatch(s.nextMatch());
                 return s;
             });
+            if (step == null) {
+                throw new IllegalStateException("Simulation step returned null");
+            }
+            // Enqueue while still holding matchLock so FIFO order matches exact committed seq order.
+            bState.pending.add(step);
         } finally {
             lock.unlock();
         }
-        if (step == null) {
-            throw new IllegalStateException("Simulation step returned null");
-        }
-        notifyListeners(step);
+        drainPendingBroadcasts(matchId, bState);
         return step.ball();
     }
 
-    public void notifyPolledBall(BallMessage ball) {
-        for (BallEventListener listener : listeners) {
-            try {
-                listener.onBallCommitted(ball);
-            } catch (Exception ex) {
-                log.warn("Listener failed on polled ball seq={}", ball.seq(), ex);
+    /**
+     * Pages through all committed DB balls after sinceSeq, broadcasting them in
+     * strict ascending seq order, and returns the highest seq seen.
+     */
+    public long pollAndBroadcastSince(String matchId, long sinceSeq) {
+        long cursor = sinceSeq;
+        while (true) {
+            List<BallMessage> page = matchRepository.findBallsSincePaged(matchId, cursor, CATCHUP_PAGE_SIZE);
+            for (BallMessage ball : page) {
+                notifyPolledBall(ball);
+                if (ball.seq() > cursor) {
+                    cursor = ball.seq();
+                }
+            }
+            if (page.size() < CATCHUP_PAGE_SIZE) {
+                return cursor;
             }
         }
     }
 
-    private void notifyListeners(CricketSimulatorEngine.SimulationStep step) {
+    public void notifyPolledBall(BallMessage ball) {
+        BroadcastState bState = broadcastStateFor(ball.matchId());
+        bState.lock.lock();
+        try {
+            if (ball.seq() <= bState.lastBroadcastSeq) {
+                return;
+            }
+            bState.lastBroadcastSeq = ball.seq();
+            dispatchBall(ball);
+        } finally {
+            bState.lock.unlock();
+        }
+    }
+
+    private void drainPendingBroadcasts(String matchId, BroadcastState bState) {
+        bState.lock.lock();
+        try {
+            CricketSimulatorEngine.SimulationStep step;
+            while ((step = bState.pending.poll()) != null) {
+                long seq = step.ball().seq();
+                if (seq <= bState.lastBroadcastSeq) {
+                    continue;
+                }
+                // Lease-handover safety net: if another instance committed balls between our
+                // last broadcast and this one, replay them strictly BEFORE broadcasting this seq.
+                if (bState.lastBroadcastSeq >= 0 && seq > bState.lastBroadcastSeq + 1) {
+                    catchUpGapLocked(matchId, bState, seq);
+                }
+                bState.lastBroadcastSeq = seq;
+                dispatchStep(step);
+            }
+        } finally {
+            bState.lock.unlock();
+        }
+    }
+
+    private void catchUpGapLocked(String matchId, BroadcastState bState, long beforeSeqExclusive) {
+        long cursor = bState.lastBroadcastSeq;
+        while (cursor < beforeSeqExclusive - 1) {
+            List<BallMessage> gap = matchRepository.findBallsBetweenPaged(
+                    matchId, cursor, beforeSeqExclusive, CATCHUP_PAGE_SIZE
+            );
+            if (gap.isEmpty()) {
+                break;
+            }
+            for (BallMessage missed : gap) {
+                bState.lastBroadcastSeq = missed.seq();
+                dispatchBall(missed);
+                cursor = missed.seq();
+            }
+            if (gap.size() < CATCHUP_PAGE_SIZE) {
+                break;
+            }
+        }
+    }
+
+    private void dispatchBall(BallMessage ball) {
+        for (BallEventListener listener : listeners) {
+            try {
+                listener.onBallCommitted(ball);
+            } catch (Exception ex) {
+                log.warn("Listener failed on ball seq={}", ball.seq(), ex);
+            }
+        }
+    }
+
+    private void dispatchStep(CricketSimulatorEngine.SimulationStep step) {
         BallMessage ball = step.ball();
         for (BallEventListener listener : listeners) {
             try {
@@ -137,6 +227,10 @@ public class MatchService implements ApplicationRunner {
                 log.warn("BallEventListener error for seq={}", ball.seq(), ex);
             }
         }
+    }
+
+    private BroadcastState broadcastStateFor(String matchId) {
+        return broadcastStates.computeIfAbsent(matchId, k -> new BroadcastState());
     }
 
     private void ensureMatchExists(String matchId) {

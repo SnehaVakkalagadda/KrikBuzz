@@ -6,6 +6,7 @@ import com.krikbuzz.match.BallEventListener;
 import com.krikbuzz.match.BallMessage;
 import com.krikbuzz.match.MatchRepository;
 import com.krikbuzz.match.MatchService;
+import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -15,8 +16,6 @@ import org.springframework.web.socket.PingMessage;
 import org.springframework.web.socket.TextMessage;
 import org.springframework.web.socket.WebSocketSession;
 
-import jakarta.annotation.PreDestroy;
-import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.time.Instant;
 import java.util.List;
@@ -29,29 +28,36 @@ import java.util.concurrent.Executors;
 /**
  * Plain WebSocket broadcast hub (no STOMP, no SockJS).
  *
- * Gap-free reconnect protocol:
+ * Gap-free, bounded-memory replay protocol:
  *   1. Register the ClientSession in buffering mode so live balls arriving
- *      during the DB read are queued instead of lost.
- *   2. Read all DB balls with seq > since (ascending) and enqueue them.
- *   3. Under the session's replay lock, drain the buffer skipping any seq
- *      already sent, then flip the session to live mode.
+ *      during the DB read are captured (or mark dirtyDuringReplay if many arrive).
+ *   2. On replayPool, read missed balls from PostgreSQL in pages of 200 and
+ *      stream them directly with TCP backpressure (never hits MAX_CLIENT_QUEUE).
+ *   3. Atomically drain buffered live balls (or re-page DB if dirtyDuringReplay)
+ *      and switch the session to LIVE mode.
  *
  * Slow-client isolation:
- *   Each session has a bounded queue drained asynchronously on a shared
- *   4-thread pool. One slow socket never blocks broadcasting to others; if
- *   its queue overflows, it is closed so it can reconnect and replay.
+ *   LIVE sends go through per-session bounded queues drained by a 4-thread pool.
+ *   On overflow, the session is marked closed immediately and receives nothing more.
  */
 @Component
 public class MatchWebSocketHub implements BallEventListener {
     private static final Logger log = LoggerFactory.getLogger(MatchWebSocketHub.class);
     private static final int MAX_CLIENT_QUEUE = 128;
+    private static final int REPLAY_PAGE_SIZE = 200;
 
     private final MatchRepository matchRepository;
     private final ObjectMapper objectMapper;
     private final ConcurrentHashMap<String, Set<ClientSession>> matchSessions = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, ClientSession> bySessionId = new ConcurrentHashMap<>();
+
     private final ExecutorService senderPool = Executors.newFixedThreadPool(4, r -> {
         Thread t = new Thread(r, "ws-sender");
+        t.setDaemon(true);
+        return t;
+    });
+    private final ExecutorService replayPool = Executors.newFixedThreadPool(2, r -> {
+        Thread t = new Thread(r, "ws-replay");
         t.setDaemon(true);
         return t;
     });
@@ -73,23 +79,36 @@ public class MatchWebSocketHub implements BallEventListener {
         matchSessions.computeIfAbsent(matchId, k -> ConcurrentHashMap.newKeySet()).add(client);
 
         if (needsReplay) {
-            replayAndGoLive(client, Math.max(0L, sinceSeq));
+            long safeSince = Math.max(0L, sinceSeq);
+            replayPool.execute(() -> replayAndGoLive(client, safeSince));
+        } else {
+            broadcastPresence(matchId);
         }
-        broadcastPresence(matchId);
     }
 
     private void replayAndGoLive(ClientSession client, long sinceSeq) {
-        // Step 2: load missed balls from DB while incoming live balls accumulate in client's buffer.
-        List<BallMessage> missed = matchRepository.findBallsSince(client.matchId(), sinceSeq);
-        long lastSent = sinceSeq;
-        for (BallMessage ball : missed) {
-            client.enqueueText(toJson(ball));
-            if (ball.seq() > lastSent) {
-                lastSent = ball.seq();
+        long cursor = sinceSeq;
+        try {
+            while (!client.isClosed()) {
+                List<BallMessage> page = matchRepository.findBallsSincePaged(client.matchId(), cursor, REPLAY_PAGE_SIZE);
+                for (BallMessage ball : page) {
+                    if (!client.sendReplayBall(ball.seq(), toJson(ball))) {
+                        return;
+                    }
+                    cursor = ball.seq();
+                }
+                if (page.size() < REPLAY_PAGE_SIZE) {
+                    if (client.tryFinishReplay(cursor)) {
+                        broadcastPresence(client.matchId());
+                        return;
+                    }
+                    // Many live balls arrived during replay; loop back and page them from DB.
+                }
             }
+        } catch (Exception ex) {
+            log.warn("Replay failed for session {}: {}", client.socket().getId(), ex.getMessage());
+            client.markClosedAndCloseAsync(CloseStatus.SERVER_ERROR);
         }
-        // Steps 3 & 4: flush buffer skipping duplicates, then atomically switch to live.
-        client.flushBufferAndGoLive(lastSent);
     }
 
     public void unregister(WebSocketSession ws) {
@@ -97,6 +116,7 @@ public class MatchWebSocketHub implements BallEventListener {
         if (client == null) {
             return;
         }
+        client.markClosedAndCloseAsync(CloseStatus.NORMAL);
         Set<ClientSession> set = matchSessions.get(client.matchId());
         if (set != null) {
             set.remove(client);
@@ -113,6 +133,13 @@ public class MatchWebSocketHub implements BallEventListener {
         String json = toJson(ball);
         for (ClientSession client : set) {
             client.onLiveBall(ball.seq(), json);
+        }
+    }
+
+    public void sendPong(WebSocketSession session) {
+        ClientSession client = bySessionId.get(session.getId());
+        if (client != null) {
+            client.enqueueFrame(new TextMessage("{\"type\":\"pong\"}"));
         }
     }
 
@@ -151,18 +178,6 @@ public class MatchWebSocketHub implements BallEventListener {
         }
     }
 
-    public void closeSlowOrBroken(ClientSession client, CloseStatus status) {
-        try {
-            if (client.socket().isOpen()) {
-                client.socket().close(status);
-            }
-        } catch (IOException ex) {
-            log.debug("Failed to close session {}: {}", client.socket().getId(), ex.getMessage());
-        } finally {
-            unregister(client.socket());
-        }
-    }
-
     private String toJson(Object payload) {
         try {
             return objectMapper.writeValueAsString(payload);
@@ -173,10 +188,11 @@ public class MatchWebSocketHub implements BallEventListener {
 
     @PreDestroy
     public void shutdown() {
+        replayPool.shutdownNow();
         senderPool.shutdownNow();
     }
 
     public void handlePong(WebSocketSession session) {
-        // Presence / keepalive acknowledged; nothing else needed.
+        // Keepalive acknowledged.
     }
 }

@@ -24,3 +24,10 @@
 4. **Native WebSocket load test**: `scripts/load-test.mjs` uses Node 22's built-in `WebSocket` (zero extra npm deps) and corrects clock skew using the server's HTTP `Date` header on `/api/health`.
 5. **512 MB RAM Docker tuning**: Multi-stage Dockerfile (`node:22-alpine` -> `maven:3.9-eclipse-temurin-21` -> `eclipse-temurin:21-jre-alpine`) runs as non-root with `-XX:MaxRAMPercentage=65.0 -XX:+UseSerialGC -Xss256k`, binding to `${PORT:-8080}`.
 
+## 2026-12-27 — Phase 2 Realtime Bug Fixes
+1. **Paged replay without `MAX_CLIENT_QUEUE` overflow**: `MatchWebSocketHub` replays in pages of 200 on a 2-thread `replayPool` directly over `sendLock` with real TCP backpressure. Live balls arriving during a long replay buffer up to `maxQueue`; if more arrive, `dirtyDuringReplay` clears the buffer and re-pages from PostgreSQL instead of dropping or closing.
+2. **Immediate close-on-overflow**: When a live client overflows `MAX_CLIENT_QUEUE`, `ClientSession` sets `closed = true` inside `replayLock`, clears pending queues, and closes the socket asynchronously so no later ball is ever sent after a gap. Strict lock order: `replayLock -> sendLock`.
+3. **Ordered post-commit broadcasts**: `MatchService` enqueues committed `SimulationStep`s into a per-match FIFO queue while holding `matchLock`, releases `matchLock`, and drains under a separate `broadcastLock` so `seq N+1` never overtakes `seq N` and DB writes never wait on sockets. In `ClientSession`, the `seq` check and enqueue share `replayLock`.
+4. **Lease handover catch-up**: `MatchSimulatorScheduler` tracks `hadLease` and calls `pollAndBroadcastNewBalls()` before bowling when acquiring the lease; `MatchService.drainPendingBroadcasts()` also catches up any DB gap `(lastBroadcastSeq, seq)` before dispatching the newly bowled ball.
+
+

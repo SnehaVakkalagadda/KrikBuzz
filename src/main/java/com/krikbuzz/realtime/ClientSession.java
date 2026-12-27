@@ -1,21 +1,33 @@
 package com.krikbuzz.realtime;
 
 import org.springframework.web.socket.CloseStatus;
-import org.springframework.web.socket.WebSocketMessage;
 import org.springframework.web.socket.TextMessage;
+import org.springframework.web.socket.WebSocketMessage;
 import org.springframework.web.socket.WebSocketSession;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * Per-client send queue and replay buffer. Guarantees:
- * - Only one thread sends on a WebSocketSession at a time.
- * - During replay, live balls are buffered and deduplicated by seq before switching live.
- * - A slow client exceeding maxQueue is closed instead of stalling other viewers.
+ * Per-client send queue and replay state machine.
+ *
+ * Locking order (strictly one direction to prevent deadlock):
+ *   replayLock -> sendLock
+ *
+ * Guarantees:
+ * - Replay streams directly under sendLock with TCP backpressure and does NOT
+ *   count against maxQueue (so replaying 2,000+ balls never trips slow_consumer).
+ * - While replaying, live balls are buffered up to maxQueue; if more live balls
+ *   arrive during a very long replay, the buffer is cleared and dirtyDuringReplay
+ *   makes the replay thread catch up from PostgreSQL instead of dropping or closing.
+ * - In LIVE mode, seq check and enqueue happen inside the same replayLock.
+ * - On live overflow, closed is set true immediately, queues are cleared, and no
+ *   further ball is ever enqueued or sent after a gap.
  */
 class ClientSession {
     private record BufferedBall(long seq, String json) {}
@@ -25,14 +37,20 @@ class ClientSession {
     private final int maxQueue;
     private final ExecutorService executor;
 
-    private final ConcurrentLinkedQueue<WebSocketMessage<?>> sendQueue = new ConcurrentLinkedQueue<>();
-    private final AtomicInteger queueSize = new AtomicInteger(0);
-    private final AtomicBoolean draining = new AtomicBoolean(false);
-
+    // Guards buffering, liveBuffer, dirtyDuringReplay, sendQueue, queueSize, lastEnqueuedSeq, closed.
     private final Object replayLock = new Object();
+    // Serializes actual socket.sendMessage() calls between replay thread and ws-sender pool.
+    private final Object sendLock = new Object();
+
+    private final ConcurrentLinkedQueue<WebSocketMessage<?>> sendQueue = new ConcurrentLinkedQueue<>();
+    private final AtomicBoolean draining = new AtomicBoolean(false);
+    private int queueSize = 0;
+
     private boolean buffering;
-    private final ConcurrentLinkedQueue<BufferedBall> liveBuffer = new ConcurrentLinkedQueue<>();
+    private boolean dirtyDuringReplay = false;
+    private final List<BufferedBall> liveBuffer = new ArrayList<>();
     private long lastEnqueuedSeq = 0;
+    private volatile boolean closed = false;
 
     ClientSession(
             WebSocketSession socket,
@@ -56,35 +74,128 @@ class ClientSession {
         return matchId;
     }
 
-    void onLiveBall(long seq, String json) {
+    boolean isClosed() {
+        return closed || !socket.isOpen();
+    }
+
+    /**
+     * Sends one historical replay ball directly under sendLock (TCP backpressure,
+     * zero queue growth against maxQueue). Returns false if the session closed.
+     */
+    boolean sendReplayBall(long seq, String json) {
+        if (isClosed()) {
+            return false;
+        }
+        synchronized (sendLock) {
+            if (isClosed()) {
+                return false;
+            }
+            try {
+                socket.sendMessage(new TextMessage(json));
+            } catch (IOException | IllegalStateException ex) {
+                markClosedAndCloseAsync(CloseStatus.SERVER_ERROR);
+                return false;
+            }
+        }
         synchronized (replayLock) {
+            if (seq > lastEnqueuedSeq) {
+                lastEnqueuedSeq = seq;
+            }
+        }
+        return true;
+    }
+
+    void onLiveBall(long seq, String json) {
+        boolean shouldSchedule = false;
+        synchronized (replayLock) {
+            if (closed || !socket.isOpen()) {
+                return;
+            }
             if (buffering) {
-                liveBuffer.add(new BufferedBall(seq, json));
-                if (liveBuffer.size() > maxQueue) {
-                    closeAsync(CloseStatus.POLICY_VIOLATION.withReason("buffer_overflow"));
+                if (dirtyDuringReplay) {
+                    // Replay thread will re-read from DB anyway; skip queueing.
+                    return;
                 }
+                if (liveBuffer.size() >= maxQueue) {
+                    // Long replay: keep memory O(1) and ask the replay thread to fetch from DB.
+                    liveBuffer.clear();
+                    dirtyDuringReplay = true;
+                    return;
+                }
+                liveBuffer.add(new BufferedBall(seq, json));
                 return;
             }
             if (seq <= lastEnqueuedSeq) {
                 return;
             }
+            if (queueSize >= maxQueue) {
+                markClosedLocked(CloseStatus.POLICY_VIOLATION.withReason("slow_consumer"));
+                return;
+            }
             lastEnqueuedSeq = seq;
+            sendQueue.add(new TextMessage(json));
+            queueSize++;
+            shouldSchedule = true;
         }
-        enqueueText(json);
+        if (shouldSchedule) {
+            scheduleDrain();
+        }
     }
 
-    void flushBufferAndGoLive(long replayedThroughSeq) {
+    /**
+     * Attempts to switch from REPLAYING to LIVE once the DB catch-up reaches the end.
+     * Returns false if live balls overflowed the buffer during replay and another DB
+     * catch-up pass is required.
+     */
+    boolean tryFinishReplay(long replayedThroughSeq) {
+        List<BufferedBall> toSend;
         synchronized (replayLock) {
+            if (closed || !socket.isOpen()) {
+                return true;
+            }
+            if (dirtyDuringReplay) {
+                dirtyDuringReplay = false;
+                liveBuffer.clear();
+                return false;
+            }
+            if (liveBuffer.isEmpty()) {
+                lastEnqueuedSeq = Math.max(lastEnqueuedSeq, replayedThroughSeq);
+                buffering = false;
+                return true;
+            }
+            toSend = new ArrayList<>(liveBuffer);
+            liveBuffer.clear();
+            toSend.sort(Comparator.comparingLong(BufferedBall::seq));
+
             long cursor = replayedThroughSeq;
-            BufferedBall pending;
-            while ((pending = liveBuffer.poll()) != null) {
+            for (BufferedBall pending : toSend) {
                 if (pending.seq() > cursor) {
-                    enqueueText(pending.json());
                     cursor = pending.seq();
                 }
             }
-            lastEnqueuedSeq = Math.max(lastEnqueuedSeq, cursor);
+            // Send buffered live balls under sendLock while keeping replayLock so no live ball overtakes them.
+            synchronized (sendLock) {
+                long sentCursor = replayedThroughSeq;
+                for (BufferedBall pending : toSend) {
+                    if (pending.seq() <= sentCursor) {
+                        continue;
+                    }
+                    try {
+                        if (!socket.isOpen()) {
+                            markClosedLocked(CloseStatus.NORMAL);
+                            return true;
+                        }
+                        socket.sendMessage(new TextMessage(pending.json()));
+                        sentCursor = pending.seq();
+                    } catch (IOException | IllegalStateException ex) {
+                        markClosedLocked(CloseStatus.SERVER_ERROR);
+                        return true;
+                    }
+                }
+                lastEnqueuedSeq = Math.max(lastEnqueuedSeq, sentCursor);
+            }
             buffering = false;
+            return true;
         }
     }
 
@@ -93,17 +204,40 @@ class ClientSession {
     }
 
     void enqueueFrame(WebSocketMessage<?> frame) {
-        if (!socket.isOpen()) {
+        boolean shouldSchedule = false;
+        synchronized (replayLock) {
+            if (closed || !socket.isOpen() || buffering) {
+                // Transient non-ball frames (presence, ping) are skipped while replaying to avoid blocking replay.
+                return;
+            }
+            if (queueSize >= maxQueue) {
+                markClosedLocked(CloseStatus.POLICY_VIOLATION.withReason("slow_consumer"));
+                return;
+            }
+            sendQueue.add(frame);
+            queueSize++;
+            shouldSchedule = true;
+        }
+        if (shouldSchedule) {
+            scheduleDrain();
+        }
+    }
+
+    void markClosedAndCloseAsync(CloseStatus status) {
+        synchronized (replayLock) {
+            markClosedLocked(status);
+        }
+    }
+
+    private void markClosedLocked(CloseStatus status) {
+        if (closed) {
             return;
         }
-        int newSize = queueSize.incrementAndGet();
-        if (newSize > maxQueue) {
-            queueSize.decrementAndGet();
-            closeAsync(CloseStatus.POLICY_VIOLATION.withReason("slow_consumer"));
-            return;
-        }
-        sendQueue.add(frame);
-        scheduleDrain();
+        closed = true;
+        sendQueue.clear();
+        liveBuffer.clear();
+        queueSize = 0;
+        executor.execute(() -> closeQuietly(status));
     }
 
     private void scheduleDrain() {
@@ -114,26 +248,37 @@ class ClientSession {
 
     private void drain() {
         try {
-            while (socket.isOpen()) {
-                WebSocketMessage<?> msg = sendQueue.poll();
-                if (msg == null) {
-                    break;
+            while (!closed && socket.isOpen()) {
+                WebSocketMessage<?> msg;
+                synchronized (replayLock) {
+                    if (closed || buffering) {
+                        break;
+                    }
+                    msg = sendQueue.poll();
+                    if (msg == null) {
+                        break;
+                    }
+                    queueSize--;
                 }
-                queueSize.decrementAndGet();
-                socket.sendMessage(msg);
+                synchronized (sendLock) {
+                    if (closed || !socket.isOpen()) {
+                        break;
+                    }
+                    socket.sendMessage(msg);
+                }
             }
         } catch (IOException | IllegalStateException ex) {
-            closeQuietly(CloseStatus.SERVER_ERROR);
+            markClosedAndCloseAsync(CloseStatus.SERVER_ERROR);
         } finally {
             draining.set(false);
-            if (socket.isOpen() && !sendQueue.isEmpty()) {
+            boolean more;
+            synchronized (replayLock) {
+                more = !closed && !buffering && socket.isOpen() && !sendQueue.isEmpty();
+            }
+            if (more) {
                 scheduleDrain();
             }
         }
-    }
-
-    private void closeAsync(CloseStatus status) {
-        executor.execute(() -> closeQuietly(status));
     }
 
     private void closeQuietly(CloseStatus status) {

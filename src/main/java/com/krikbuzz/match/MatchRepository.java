@@ -159,6 +159,32 @@ public class MatchRepository {
                 """, ballRowMapper(), matchId, sinceSeq);
     }
 
+    public List<BallMessage> findBallsSincePaged(String matchId, long sinceSeq, int limit) {
+        return jdbc.query("""
+                SELECT match_id, seq, game_no, innings, over_no, ball_in_over,
+                       batter, bowler, runs, extras, extra_type, wicket, wicket_type,
+                       score_runs, score_wickets, score_overs, score_run_rate, score_target,
+                       commentary, commentary_source, created_at
+                FROM balls
+                WHERE match_id = ? AND seq > ?
+                ORDER BY seq ASC
+                LIMIT ?
+                """, ballRowMapper(), matchId, sinceSeq, limit);
+    }
+
+    public List<BallMessage> findBallsBetweenPaged(String matchId, long afterExclusive, long beforeExclusive, int limit) {
+        return jdbc.query("""
+                SELECT match_id, seq, game_no, innings, over_no, ball_in_over,
+                       batter, bowler, runs, extras, extra_type, wicket, wicket_type,
+                       score_runs, score_wickets, score_overs, score_run_rate, score_target,
+                       commentary, commentary_source, created_at
+                FROM balls
+                WHERE match_id = ? AND seq > ? AND seq < ?
+                ORDER BY seq ASC
+                LIMIT ?
+                """, ballRowMapper(), matchId, afterExclusive, beforeExclusive, limit);
+    }
+
     public List<BallMessage> findRecentBalls(String matchId, int limit) {
         return jdbc.query("""
                 SELECT * FROM (

@@ -43,14 +43,10 @@ public class MatchWebSocketHandler extends TextWebSocketHandler {
 
     @Override
     protected void handleTextMessage(WebSocketSession session, TextMessage message) {
-        // Lightweight client ping/heartbeat support over JSON text frames.
+        // Lightweight client ping/heartbeat routed through the hub queue so sends stay serialized.
         String payload = message.getPayload();
         if (payload != null && payload.contains("\"ping\"")) {
-            try {
-                session.sendMessage(new TextMessage("{\"type\":\"pong\"}"));
-            } catch (Exception ex) {
-                log.debug("Failed to send pong: {}", ex.getMessage());
-            }
+            hub.sendPong(session);
         }
     }
 
