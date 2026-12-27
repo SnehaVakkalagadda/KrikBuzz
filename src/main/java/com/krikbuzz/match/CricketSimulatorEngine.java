@@ -45,8 +45,18 @@ public class CricketSimulatorEngine {
             int completedGameNo,
             int completedInnings,
             boolean inningsEnded,
-            boolean gameEnded
-    ) {}
+            boolean gameEnded,
+            MatchState.InningsSnapshot completedSnapshot
+    ) {
+        public SimulationStep(
+                BallMessage ball, MatchRow nextMatch, boolean overEnded,
+                int completedOverNo, int completedOverRuns, int completedGameNo,
+                int completedInnings, boolean inningsEnded, boolean gameEnded
+        ) {
+            this(ball, nextMatch, overEnded, completedOverNo, completedOverRuns,
+                    completedGameNo, completedInnings, inningsEnded, gameEnded, null);
+        }
+    }
 
     public SimulationStep step(MatchRow current, Random rng, Instant now) {
         return stepWithOutcome(current, rollOutcome(rng), rng, now);
@@ -248,10 +258,22 @@ public class CricketSimulatorEngine {
                     nextState
             );
             return new SimulationStep(ball, next, true, ballOverNo, completedOverRuns,
-                    current.gameNo(), 1, true, false);
+                    current.gameNo(), 1, true, false, snap);
         }
 
         // Innings 2 ended -> compute result and loop into gameNo + 1, keeping seq increasing forever.
+        MatchState.InningsSnapshot snap2 = new MatchState.InningsSnapshot(
+                current.battingTeam(),
+                current.bowlingTeam(),
+                newRuns,
+                newWickets,
+                scoreOvers,
+                runRate,
+                state.extrasTotal,
+                List.copyOf(state.batters.values()),
+                List.copyOf(state.bowlers.values()),
+                List.copyOf(state.fallOfWickets)
+        );
         String result = buildResultText(current.battingTeam(), current.bowlingTeam(), newRuns, newWickets, current.target());
         // Swap who bats first in the next game for variety.
         String nextFirstBat = current.gameNo() % 2 == 1 ? current.teamB() : current.teamA();
@@ -282,7 +304,7 @@ public class CricketSimulatorEngine {
                 nextState
         );
         return new SimulationStep(ball, next, true, ballOverNo, completedOverRuns,
-                current.gameNo(), 2, true, true);
+                current.gameNo(), 2, true, true, snap2);
     }
 
     public BallOutcome rollOutcome(Random rng) {

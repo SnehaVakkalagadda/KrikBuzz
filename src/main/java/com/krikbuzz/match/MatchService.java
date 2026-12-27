@@ -229,7 +229,9 @@ public class MatchService implements ApplicationRunner {
                     );
                 }
                 if (step.inningsEnded()) {
-                    MatchState.InningsSnapshot snap = step.nextMatch().state().innings1;
+                    MatchState.InningsSnapshot snap = step.completedSnapshot() != null
+                            ? step.completedSnapshot()
+                            : step.nextMatch().state().innings1;
                     listener.onInningsEnded(
                             ball.matchId(), step.completedGameNo(), step.completedInnings(),
                             snap, step.nextMatch().state().lastResult
