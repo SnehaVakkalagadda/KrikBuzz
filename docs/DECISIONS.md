@@ -30,4 +30,12 @@
 3. **Ordered post-commit broadcasts**: `MatchService` enqueues committed `SimulationStep`s into a per-match FIFO queue while holding `matchLock`, releases `matchLock`, and drains under a separate `broadcastLock` so `seq N+1` never overtakes `seq N` and DB writes never wait on sockets. In `ClientSession`, the `seq` check and enqueue share `replayLock`.
 4. **Lease handover catch-up**: `MatchSimulatorScheduler` tracks `hadLease` and calls `pollAndBroadcastNewBalls()` before bowling when acquiring the lease; `MatchService.drainPendingBroadcasts()` also catches up any DB gap `(lastBroadcastSeq, seq)` before dispatching the newly bowled ball.
 
+## 2026-12-27 — Live Load Test Fixes & Phases 3–5 Decisions
+1. **Fresh `PingMessage` per client**: Sharing a single `PingMessage(ByteBuffer)` across sender threads corrupted buffer position/limit during concurrent sends on Render; fixed to allocate per client.
+2. **Debounced presence broadcasts**: Coalesced join/leave presence updates to a 2-second scheduled flush so 50 simultaneous connects produce ~50 frames instead of ~2,500 on Render's 0.1 vCPU.
+3. **Global 404/405 JSON error handling**: Handled `NoResourceFoundException`, `NoHandlerFoundException`, and `HttpRequestMethodNotSupportedException` cleanly in `GlobalExceptionHandler` and allowed all methods through security on `/api/health` and `/api/time` so unsupported methods return `405` JSON.
+4. **Tests never spend AI quota**: Explicitly blanked `gemini-api-key` and `groq-api-key` in `src/test/resources/application-test.yml` so `mvn test` stays offline and deterministic even when `.env` has live AI keys.
+5. **UI design (Phase 5)**: Original night-stadium slate + electric emerald design (responsive 360px to desktop), zero `dangerouslySetInnerHTML`, `prefers-reduced-motion` respected, polite `aria-live` region announcing wickets and over ends only, and free browser Web Speech API voice button in Ask with typed fallback.
+
+
 
