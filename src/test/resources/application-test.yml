@@ -1,0 +1,21 @@
+spring:
+  flyway:
+    enabled: true
+    schemas: test
+    default-schema: test
+    create-schemas: true
+
+app:
+  db-schema: test
+  jwt:
+    secret: test-jwt-secret-key-for-krikbuzz-live-unit-tests-min-32-bytes
+    expiry-minutes: 60
+  admin:
+    email: admin@krikbuzz.test
+    password: AdminTestPassword123!
+    name: Test Admin
+  simulator:
+    enabled: false
+    interval-ms: 2500
+    lease-seconds: 10
+    retention-hours: 48

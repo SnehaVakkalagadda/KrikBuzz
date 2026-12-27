@@ -1,0 +1,18 @@
+# Design Decisions (Krikbuzz Live)
+
+## 2026-12-27 — Phase 1 Decisions
+1. **Spring Boot 3.5.5 + Spring JDBC (`JdbcTemplate`)**: Chosen over JPA/Hibernate to keep per-ball DB round trips explicit and minimal (Hikari pool max 5), avoid lazy-loading bugs, and stay well within the 512 MB RAM budget on Render free tier.
+2. **Java 21 target**: Compiled with `<java.version>21</java.version>` so the Docker image (`eclipse-temurin:21-jre-alpine`) and Render match cleanly.
+3. **Database schema isolation (`DB_SCHEMA`)**: Default `dev` locally, `live` on Render, `test` in embedded PostgreSQL tests. Applied via both Flyway (`schemas`, `default-schema`) and pgJDBC `currentSchema` parameter so Supabase session pooler (port 5432) always resolves the right schema.
+4. **LLM model defaults verified**:
+   - Gemini default: `gemini-3.5-flash-lite` (active production model in the Gemini 3 lite tier).
+   - Groq default: `openai/gpt-oss-20b` (Llama models are no longer on Groq's free tier; `openai/gpt-oss-20b` is available without a card).
+   - Both are configurable via `GEMINI_MODEL` and `GROQ_MODEL`.
+5. **Simulator teams & bowler rule**: Two fictional teams (**Deccan Hawks** vs **Coastal Sharks**), 11 invented players each, with 6 designated bowlers per side so the 4-over limit and no-consecutive-overs rule always have an eligible bowler.
+6. **Ball `over` and `ballInOver` numbering**: `over` is 1-based (`1..20`) to match prediction API numbering. `ballInOver` is the legal ball count within that over (`1..6` for legal balls; unchanged on wides/no-balls, so a wide before the first legal ball reports `0`).
+7. **Monotonic `seq` and `gameNo`**: `seq` strictly increases forever and never resets across innings or games. `game_no` separates repeated games on the `"demo"` match so predictions and queries never clash.
+8. **Simulator locking and lease**: Each ball uses an in-process per-match `ReentrantLock` AND a Postgres `SELECT ... FOR UPDATE` row lock inside the transaction, so the 2.5s timer and `POST /api/matches/:id/simulate` never duplicate or skip `seq`. A `simulator_lease` table ensures only one instance bowls during overlapping Render deployments; non-lease instances poll the DB and broadcast new balls to their clients.
+9. **48-hour ball retention**: A scheduled cleanup removes balls older than 48 hours *only* from finished games (`game_no < current_game_no`), so the current game is never deleted.
+10. **JWT secret fallback**: In local dev/tests when `JWT_SECRET` is missing, generate a random ephemeral 256-bit key per startup and log a warning (never log the key). Production should always set `JWT_SECRET` (min 32 bytes) via env.
+11. **Embedded PostgreSQL for tests**: Uses `io.zonky.test:embedded-postgres` with darwin-arm64v8 and linux-amd64 binaries so automated tests run against real PostgreSQL and never touch Supabase.
+12. **Admin seeding**: Seeded only when both `ADMIN_EMAIL` and `ADMIN_PASSWORD` are non-blank, using `ON CONFLICT (email) DO NOTHING` (never overwrites existing users or logs credentials).
