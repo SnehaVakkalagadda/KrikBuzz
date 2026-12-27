@@ -19,3 +19,7 @@ app:
     interval-ms: 2500
     lease-seconds: 10
     retention-hours: 48
+  ai:
+    # Keep automated tests offline and never spend real Gemini/Groq free-tier quota.
+    gemini-api-key: ""
+    groq-api-key: ""
