@@ -11,18 +11,23 @@ import com.krikbuzz.realtime.MatchWebSocketHub;
 import com.krikbuzz.web.ApiException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.boot.ApplicationArguments;
+import org.springframework.boot.ApplicationRunner;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.http.HttpStatus;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.Instant;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.locks.ReentrantLock;
 
 @Service
-public class PredictionService implements BallEventListener {
+public class PredictionService implements BallEventListener, ApplicationRunner {
     private static final Logger log = LoggerFactory.getLogger(PredictionService.class);
 
     private final PredictionRepository predictionRepository;
@@ -47,6 +52,11 @@ public class PredictionService implements BallEventListener {
         matchService.addListener(this);
     }
 
+    @Override
+    public void run(ApplicationArguments args) {
+        reconcilePendingPredictions();
+    }
+
     public PredictionDtos.PredictionView placePrediction(
             long userId, String matchId, PredictionDtos.CreatePredictionRequest req
     ) {
@@ -63,14 +73,14 @@ public class PredictionService implements BallEventListener {
                 CricketSimulatorEngine.MatchRow row = matchRepository.findByIdForUpdate(matchId)
                         .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "match_not_found", "Unknown match: " + matchId));
 
-                int targetGameNo = resolveAndValidateTargetGame(row, req.innings(), req.over());
+                int targetGameNo = resolveAndValidateTargetGame(row, req.innings(), req.over(), req.gameNo());
                 try {
                     return predictionRepository.insert(
                             userId, matchId, targetGameNo, req.innings(), req.over(), req.bucket()
                     );
                 } catch (DuplicateKeyException ex) {
                     throw new ApiException(HttpStatus.CONFLICT, "duplicate_prediction",
-                            "You already predicted over " + req.over() + " of innings " + req.innings());
+                            "You already predicted over " + req.over() + " of innings " + req.innings() + " (game " + targetGameNo + ")");
                 }
             });
         } finally {
@@ -78,23 +88,41 @@ public class PredictionService implements BallEventListener {
         }
     }
 
-    private int resolveAndValidateTargetGame(CricketSimulatorEngine.MatchRow row, int innings, int overNo) {
+    private int resolveAndValidateTargetGame(
+            CricketSimulatorEngine.MatchRow row, int innings, int overNo, Integer requestedGameNo
+    ) {
+        int currGame = row.gameNo();
+        int targetGame = requestedGameNo == null ? currGame : requestedGameNo;
+
+        if (targetGame < currGame) {
+            throw new ApiException(HttpStatus.CONFLICT, "over_locked",
+                    "Game " + targetGame + " has already finished");
+        }
+        if (targetGame > currGame + 1) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "invalid_input",
+                    "You can only predict the current game or next game (" + (currGame + 1) + ")");
+        }
+        if (targetGame == currGame + 1) {
+            // Next game has not started yet; any innings/over is open.
+            return targetGame;
+        }
+
+        // targetGame == currGame
         int currInnings = row.innings();
         int currOver = CricketRules.currentOverNumber(row.legalBalls());
         boolean overStarted = row.state().overHasStarted;
 
+        if (innings < currInnings) {
+            throw new ApiException(HttpStatus.CONFLICT, "over_locked",
+                    "Innings " + innings + " of game " + currGame + " is already finished");
+        }
         if (innings == currInnings) {
             if (overNo < currOver || (overNo == currOver && overStarted)) {
                 throw new ApiException(HttpStatus.CONFLICT, "over_locked",
                         "Over " + overNo + " of innings " + innings + " has already started");
             }
-            return row.gameNo();
         }
-        if (currInnings == 1 && innings == 2) {
-            return row.gameNo();
-        }
-        // During innings 2, predicting innings 1 targets the NEXT game automatically.
-        return row.gameNo() + 1;
+        return targetGame;
     }
 
     public PredictionDtos.LeaderboardResponse getLeaderboard(String matchId) {
@@ -109,6 +137,78 @@ public class PredictionService implements BallEventListener {
             throw new ApiException(HttpStatus.NOT_FOUND, "match_not_found", "Unknown match: " + matchId);
         }
         return predictionRepository.findByUser(matchId, userId, 50);
+    }
+
+    /**
+     * Repeatable, idempotent recovery sweep: scores or voids any pending predictions
+     * whose over already finished (e.g. if the server crashed between saving the last
+     * ball of an over and calling onOverCompleted).
+     */
+    @Scheduled(fixedDelay = 30_000, initialDelay = 15_000)
+    public int reconcilePendingPredictions() {
+        List<PredictionRepository.PendingGroup> groups;
+        try {
+            groups = predictionRepository.findDistinctPendingGroups();
+        } catch (Exception ex) {
+            log.debug("Recovery sweep skipped: {}", ex.getMessage());
+            return 0;
+        }
+        int touched = 0;
+        Set<String> updatedMatches = new HashSet<>();
+
+        for (var g : groups) {
+            var matchOpt = matchRepository.findById(g.matchId());
+            if (matchOpt.isEmpty()) {
+                continue;
+            }
+            var m = matchOpt.get();
+            int currOver = CricketRules.currentOverNumber(m.legalBalls());
+            boolean finished = g.gameNo() < m.gameNo()
+                    || (g.gameNo() == m.gameNo() && g.innings() < m.innings())
+                    || (g.gameNo() == m.gameNo() && g.innings() == m.innings() && g.overNo() < currOver);
+            if (!finished) {
+                continue;
+            }
+            int[] stats = predictionRepository.sumBallsForOver(g.matchId(), g.gameNo(), g.innings(), g.overNo());
+            int ballCount = stats[0];
+            int totalRuns = stats[1];
+
+            if (ballCount > 0) {
+                String actualBucket = PredictionRules.bucketForRuns(totalRuns);
+                Integer count = txTemplate.execute(s -> {
+                    var pending = predictionRepository.findPendingForOver(g.matchId(), g.gameNo(), g.innings(), g.overNo());
+                    for (var p : pending) {
+                        predictionRepository.markScored(p.id(), totalRuns, actualBucket,
+                                PredictionRules.scorePoints(p.bucket(), actualBucket));
+                    }
+                    return pending.size();
+                });
+                if (count != null && count > 0) {
+                    touched += count;
+                    updatedMatches.add(g.matchId());
+                }
+            } else {
+                int voided = predictionRepository.voidOver(g.matchId(), g.gameNo(), g.innings(), g.overNo());
+                if (voided > 0) {
+                    touched += voided;
+                    updatedMatches.add(g.matchId());
+                }
+            }
+        }
+
+        for (String matchId : updatedMatches) {
+            List<PredictionDtos.LeaderboardEntry> board = predictionRepository.findLeaderboard(matchId, 50);
+            hub.broadcastEvent(matchId, Map.of(
+                    "type", "leaderboard",
+                    "matchId", matchId,
+                    "leaderboard", board,
+                    "ts", Instant.now().toString()
+            ));
+        }
+        if (touched > 0) {
+            log.info("Recovery sweep reconciled {} pending predictions.", touched);
+        }
+        return touched;
     }
 
     @Override

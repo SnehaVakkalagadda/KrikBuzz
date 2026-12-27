@@ -22,8 +22,15 @@ public final class PredictionDtos {
             Integer over,
 
             @NotBlank(message = "bucket is required")
-            String bucket
-    ) {}
+            String bucket,
+
+            // Optional: defaults to current gameNo when omitted. UI passes currentGameNo + 1 for next game.
+            Integer gameNo
+    ) {
+        public CreatePredictionRequest(Integer innings, Integer over, String bucket) {
+            this(innings, over, bucket, null);
+        }
+    }
 
     public record PredictionView(
             long id,

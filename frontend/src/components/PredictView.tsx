@@ -40,9 +40,10 @@ export function PredictView({ match, user, token, onRequireLogin }: Props) {
     setLoading(true);
     setMessage(null);
     try {
+      const targetGameNo = match.innings === 2 && innings === 1 ? match.gameNo + 1 : match.gameNo;
       const created = await apiFetch<PredictionView>(
         `/api/matches/${match.id}/predictions`,
-        { method: "POST", body: JSON.stringify({ innings, over, bucket }) },
+        { method: "POST", body: JSON.stringify({ innings, over, bucket, gameNo: targetGameNo }) },
         token
       );
       setHistory((prev) => [created, ...prev]);

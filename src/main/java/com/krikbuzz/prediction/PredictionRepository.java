@@ -51,6 +51,45 @@ public class PredictionRepository {
         );
     }
 
+    public record PendingGroup(String matchId, int gameNo, int innings, int overNo) {}
+
+    public List<PendingGroup> findDistinctPendingGroups() {
+        return jdbc.query("""
+                SELECT DISTINCT match_id, game_no, innings, over_no
+                FROM predictions
+                WHERE status = 'pending'
+                ORDER BY match_id, game_no, innings, over_no
+                """,
+                (rs, rowNum) -> new PendingGroup(
+                        rs.getString("match_id"),
+                        rs.getInt("game_no"),
+                        rs.getInt("innings"),
+                        rs.getInt("over_no")
+                )
+        );
+    }
+
+    public int[] sumBallsForOver(String matchId, int gameNo, int innings, int overNo) {
+        return jdbc.queryForObject("""
+                SELECT COUNT(*)::int AS cnt, COALESCE(SUM(runs + extras), 0)::int AS total_runs
+                FROM balls
+                WHERE match_id = ? AND game_no = ? AND innings = ? AND over_no = ?
+                """,
+                (rs, rowNum) -> new int[]{rs.getInt("cnt"), rs.getInt("total_runs")},
+                matchId, gameNo, innings, overNo
+        );
+    }
+
+    public int voidOver(String matchId, int gameNo, int innings, int overNo) {
+        return jdbc.update("""
+                UPDATE predictions
+                SET status = 'void', points = 0, scored_at = NOW()
+                WHERE match_id = ? AND game_no = ? AND innings = ? AND over_no = ? AND status = 'pending'
+                """,
+                matchId, gameNo, innings, overNo
+        );
+    }
+
     public int voidUnplayedOvers(String matchId, int gameNo, int innings, int lastPlayedOverNo) {
         return jdbc.update("""
                 UPDATE predictions
