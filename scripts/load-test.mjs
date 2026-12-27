@@ -65,6 +65,7 @@ async function main() {
 
   const stats = [];
   const allDelays = [];
+  const slowEvents = [];
   const activeSockets = new Set();
   let stopped = false;
 
@@ -103,6 +104,9 @@ async function main() {
         c.lastSeq = Math.max(c.lastSeq, seq);
         if (seq > startSeq && c.isLivePhase) {
           allDelays.push(delayMs);
+          if (delayMs >= 800) {
+            slowEvents.push({ client: idx, seq, delayMs: Math.round(delayMs), reconnectGroup: c.inReconnectGroup, ts: msg.ts });
+          }
         }
       }
     });
@@ -234,6 +238,9 @@ async function main() {
   if (unexpectedDuplicates > 0) failures.push(`unexpectedDuplicates=${unexpectedDuplicates}`);
   if (neverConnected > 0) failures.push(`neverConnected=${neverConnected}`);
   if (allDelays.length > 0 && p95 > 1000) failures.push(`p95DelayMs=${Math.round(p95)} > 1000`);
+  if (allDelays.length > 0 && maxDelay >= 1000) failures.push(`maxDelayMs=${Math.round(maxDelay)} >= 1000`);
+
+  slowEvents.sort((a, b) => b.delayMs - a.delayMs);
 
   const report = {
     baseUrl,
@@ -259,6 +266,7 @@ async function main() {
     },
     passed: failures.length === 0,
     failures,
+    slowestOver800ms: slowEvents.slice(0, 10),
     missingSample: missingDetails
   };
 
