@@ -4,7 +4,7 @@
  * Usage:
  *   node scripts/load-test.mjs <baseUrl> [clients=50] [durationSec=60] [matchId=demo]
  * Example:
- *   node scripts/load-test.mjs http://localhost:8080
+ *   node scripts/load-test.mjs https://krikbuzz-live-z5bp.onrender.com 50 60 demo
  */
 
 const baseUrlArg = process.argv[2];
@@ -18,6 +18,7 @@ const numClients = Number(process.argv[3] || 50);
 const durationSec = Number(process.argv[4] || 60);
 const matchId = process.argv[5] || "demo";
 const wsBase = baseUrl.replace(/^http/i, "ws");
+const REWIND_BALLS = 3;
 
 function percentile(sorted, p) {
   if (sorted.length === 0) return 0;
@@ -25,22 +26,24 @@ function percentile(sorted, p) {
   return sorted[idx];
 }
 
-async function measureClockOffsetMs() {
-  const samples = [];
-  for (let i = 0; i < 3; i++) {
+async function measureClockOffsetMs(samplesCount = 12) {
+  let best = null;
+  for (let i = 0; i < samplesCount; i++) {
     const t0 = Date.now();
-    const res = await fetch(`${baseUrl}/api/health`);
+    const res = await fetch(`${baseUrl}/api/time`);
     const t1 = Date.now();
-    const dateHdr = res.headers.get("date");
-    if (dateHdr) {
-      const serverMs = new Date(dateHdr).getTime() + 500; // Date header has 1s precision; +500ms midpoint
-      const localMid = (t0 + t1) / 2;
-      samples.push(serverMs - localMid);
+    if (!res.ok) {
+      throw new Error(`GET /api/time failed with ${res.status}`);
+    }
+    const data = await res.json();
+    const rtt = t1 - t0;
+    const localMid = (t0 + t1) / 2;
+    const offset = Number(data.epochMs) - localMid;
+    if (best === null || rtt < best.rtt) {
+      best = { rtt, offset };
     }
   }
-  if (samples.length === 0) return 0;
-  samples.sort((a, b) => a - b);
-  return samples[Math.floor(samples.length / 2)];
+  return best;
 }
 
 async function fetchSnapshotSeq() {
@@ -54,8 +57,8 @@ async function fetchSnapshotSeq() {
 
 async function main() {
   console.log(`Target: ${baseUrl} | clients=${numClients} | duration=${durationSec}s | matchId=${matchId}`);
-  const clockOffsetMs = await measureClockOffsetMs();
-  console.log(`Estimated server-local clock offset: ${Math.round(clockOffsetMs)} ms`);
+  const clock = await measureClockOffsetMs(12);
+  console.log(`Clock offset from lowest-RTT sample (12 samples): ${clock.offset.toFixed(1)} ms (RTT ${clock.rtt} ms)`);
 
   const startSeq = await fetchSnapshotSeq();
   console.log(`Starting snapshot seq: ${startSeq}`);
@@ -85,9 +88,10 @@ async function main() {
       if (msg.type !== "ball") return;
 
       const seq = Number(msg.seq);
-      const recvServerAligned = Date.now() + clockOffsetMs;
+      const recvServerAligned = Date.now() + clock.offset;
       const sentMs = msg.ts ? Date.parse(msg.ts) : recvServerAligned;
-      const delayMs = Math.max(0, recvServerAligned - sentMs);
+      // Do NOT clamp negative delays to 0 — report them honestly.
+      const delayMs = recvServerAligned - sentMs;
 
       if (c.seen.has(seq)) {
         c.duplicates++;
@@ -101,8 +105,6 @@ async function main() {
           allDelays.push(delayMs);
         }
       }
-      if (c.firstSeq === null || seq < c.firstSeq) c.firstSeq = seq;
-      if (c.maxSeq === null || seq > c.maxSeq) c.maxSeq = seq;
     });
 
     ws.addEventListener("error", () => {
@@ -113,12 +115,11 @@ async function main() {
       activeSockets.delete(ws);
       if (!stopped && c.shouldReconnect) {
         c.shouldReconnect = false;
-        const rewind = Math.max(startSeq, c.lastSeq - 3);
+        const rewind = Math.max(startSeq, c.lastSeq - REWIND_BALLS);
         setTimeout(() => {
           if (!stopped) {
             c.isLivePhase = false;
             const next = connectClient(idx, rewind);
-            // Allow replay burst to finish before tracking live latency again
             setTimeout(() => { c.isLivePhase = true; }, 1000);
             c.ws = next;
           }
@@ -133,13 +134,12 @@ async function main() {
     stats.push({
       id: i,
       seen: new Set(),
-      firstSeq: null,
-      maxSeq: null,
       lastSeq: startSeq,
       duplicates: 0,
       orderErrors: 0,
       errors: 0,
       connects: 0,
+      inReconnectGroup: false,
       shouldReconnect: false,
       isLivePhase: true,
       ws: null
@@ -147,13 +147,13 @@ async function main() {
     stats[i].ws = connectClient(i, startSeq);
   }
 
-  // Force ~20% of clients to disconnect & replay from an older seq halfway through.
+  const reconnectCount = Math.max(1, Math.floor(numClients * 0.2));
   const reconnectTimer = setTimeout(() => {
-    const count = Math.max(1, Math.floor(numClients * 0.2));
-    console.log(`Forcing ${count} clients to reconnect and replay...`);
-    for (let i = 0; i < count; i++) {
+    console.log(`Forcing ${reconnectCount} clients to reconnect (rewind ${REWIND_BALLS} balls)...`);
+    for (let i = 0; i < reconnectCount; i++) {
       const c = stats[i];
       if (c.ws && c.ws.readyState === WebSocket.OPEN) {
+        c.inReconnectGroup = true;
         c.shouldReconnect = true;
         c.ws.close(1000, "planned_reconnect_test");
       }
@@ -164,55 +164,90 @@ async function main() {
   stopped = true;
   clearTimeout(reconnectTimer);
 
+  // Brief grace period for in-flight last ball delivery
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  const endSeq = await fetchSnapshotSeq();
+
   for (const ws of activeSockets) {
     try { ws.close(1000, "done"); } catch {}
   }
 
-  const endSeq = await fetchSnapshotSeq();
   let totalMissing = 0;
-  let totalDuplicates = 0;
+  let expectedReconnectDuplicates = 0;
+  let unexpectedDuplicates = 0;
   let totalOrderErrors = 0;
   let totalErrors = 0;
+  let neverConnected = 0;
   let totalBallsReceived = 0;
 
   for (const c of stats) {
-    totalDuplicates += c.duplicates;
+    if (c.connects === 0) {
+      neverConnected++;
+    }
+    if (c.inReconnectGroup) {
+      const allowed = Math.min(c.duplicates, REWIND_BALLS);
+      expectedReconnectDuplicates += allowed;
+      unexpectedDuplicates += Math.max(0, c.duplicates - REWIND_BALLS);
+    } else {
+      unexpectedDuplicates += c.duplicates;
+    }
     totalOrderErrors += c.orderErrors;
     totalErrors += c.errors;
     totalBallsReceived += c.seen.size;
+
     if (endSeq > startSeq) {
-      for (let seq = startSeq + 1; seq <= endSeq; seq++) {
+      for (let seq = startSeq + 1; seq < endSeq; seq++) {
         if (!c.seen.has(seq)) {
-          // Allow the very last in-flight ball at shutdown to be absent
-          if (seq < endSeq) totalMissing++;
+          totalMissing++;
         }
       }
     }
   }
 
   allDelays.sort((a, b) => a - b);
+  const p50 = percentile(allDelays, 50);
+  const p95 = percentile(allDelays, 95);
+  const minDelay = allDelays.length ? allDelays[0] : 0;
+  const maxDelay = allDelays.length ? allDelays[allDelays.length - 1] : 0;
+  const negativeSamples = allDelays.filter((d) => d < 0).length;
+
+  const failures = [];
+  if (totalMissing > 0) failures.push(`missingBalls=${totalMissing}`);
+  if (totalOrderErrors > 0) failures.push(`orderErrors=${totalOrderErrors}`);
+  if (unexpectedDuplicates > 0) failures.push(`unexpectedDuplicates=${unexpectedDuplicates}`);
+  if (neverConnected > 0) failures.push(`neverConnected=${neverConnected}`);
+  if (allDelays.length > 0 && p95 > 1000) failures.push(`p95DelayMs=${Math.round(p95)} > 1000`);
+
   const report = {
     baseUrl,
     clients: numClients,
     durationSec,
+    clockOffsetMs: Number(clock.offset.toFixed(1)),
+    clockMinRttMs: clock.rtt,
     seqRange: `${startSeq} -> ${endSeq} (${Math.max(0, endSeq - startSeq)} new balls)`,
+    neverConnected,
     totalBallsReceived,
     missingBalls: totalMissing,
-    duplicates: totalDuplicates,
+    expectedReconnectDuplicates,
+    unexpectedDuplicates,
     orderErrors: totalOrderErrors,
     socketErrors: totalErrors,
     latencyMs: {
       samples: allDelays.length,
-      p50: Math.round(percentile(allDelays, 50)),
-      p95: Math.round(percentile(allDelays, 95)),
-      max: allDelays.length ? Math.round(allDelays[allDelays.length - 1]) : 0
-    }
+      negativeSamples,
+      min: Math.round(minDelay),
+      p50: Math.round(p50),
+      p95: Math.round(p95),
+      max: Math.round(maxDelay)
+    },
+    passed: failures.length === 0,
+    failures
   };
 
   console.log("\n=== LOAD TEST REPORT ===");
   console.log(JSON.stringify(report, null, 2));
 
-  if (totalOrderErrors > 0) {
+  if (failures.length > 0) {
     process.exitCode = 1;
   }
 }

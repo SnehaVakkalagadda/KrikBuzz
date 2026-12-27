@@ -98,11 +98,17 @@ public class MatchWebSocketHub implements BallEventListener {
                     cursor = ball.seq();
                 }
                 if (page.size() < REPLAY_PAGE_SIZE) {
-                    if (client.tryFinishReplay(cursor)) {
+                    ClientSession.ReplayStepResult res = client.tryFinishReplay(cursor);
+                    cursor = res.cursor();
+                    while (res.status() == ClientSession.ReplayStepStatus.DRAINED_CONTINUE && !client.isClosed()) {
+                        res = client.tryFinishReplay(cursor);
+                        cursor = res.cursor();
+                    }
+                    if (res.status() == ClientSession.ReplayStepStatus.DONE) {
                         broadcastPresence(client.matchId());
                         return;
                     }
-                    // Many live balls arrived during replay; loop back and page them from DB.
+                    // NEEDS_DB_CATCHUP: many live balls arrived during replay; loop and page them from DB.
                 }
             }
         } catch (Exception ex) {

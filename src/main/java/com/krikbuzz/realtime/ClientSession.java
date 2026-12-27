@@ -17,14 +17,16 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * Per-client send queue and replay state machine.
  *
  * Locking order (strictly one direction to prevent deadlock):
- *   replayLock -> sendLock
+ *   replayLock -> sendLock  (AND socket I/O NEVER happens while holding replayLock!)
  *
  * Guarantees:
  * - Replay streams directly under sendLock with TCP backpressure and does NOT
  *   count against maxQueue (so replaying 2,000+ balls never trips slow_consumer).
- * - While replaying, live balls are buffered up to maxQueue; if more live balls
- *   arrive during a very long replay, the buffer is cleared and dirtyDuringReplay
- *   makes the replay thread catch up from PostgreSQL instead of dropping or closing.
+ * - tryFinishReplay() copies liveBuffer and releases replayLock BEFORE any
+ *   socket.sendMessage(), so one slow reconnecting client can NEVER block
+ *   onLiveBall() for the shared broadcast thread.
+ * - While replaying, if more than maxQueue live balls arrive, the buffer is
+ *   cleared and dirtyDuringReplay makes the replay thread catch up from Postgres.
  * - In LIVE mode, seq check and enqueue happen inside the same replayLock.
  * - On live overflow, closed is set true immediately, queues are cleared, and no
  *   further ball is ever enqueued or sent after a gap.
@@ -32,12 +34,16 @@ import java.util.concurrent.atomic.AtomicBoolean;
 class ClientSession {
     private record BufferedBall(long seq, String json) {}
 
+    enum ReplayStepStatus { DONE, DRAINED_CONTINUE, NEEDS_DB_CATCHUP }
+    record ReplayStepResult(ReplayStepStatus status, long cursor) {}
+
     private final WebSocketSession socket;
     private final String matchId;
     private final int maxQueue;
     private final ExecutorService executor;
 
     // Guards buffering, liveBuffer, dirtyDuringReplay, sendQueue, queueSize, lastEnqueuedSeq, closed.
+    // Never perform socket I/O while holding this lock!
     private final Object replayLock = new Object();
     // Serializes actual socket.sendMessage() calls between replay thread and ws-sender pool.
     private final Object sendLock = new Object();
@@ -78,10 +84,6 @@ class ClientSession {
         return closed || !socket.isOpen();
     }
 
-    /**
-     * Sends one historical replay ball directly under sendLock (TCP backpressure,
-     * zero queue growth against maxQueue). Returns false if the session closed.
-     */
     boolean sendReplayBall(long seq, String json) {
         if (isClosed()) {
             return false;
@@ -113,11 +115,9 @@ class ClientSession {
             }
             if (buffering) {
                 if (dirtyDuringReplay) {
-                    // Replay thread will re-read from DB anyway; skip queueing.
                     return;
                 }
                 if (liveBuffer.size() >= maxQueue) {
-                    // Long replay: keep memory O(1) and ask the replay thread to fetch from DB.
                     liveBuffer.clear();
                     dirtyDuringReplay = true;
                     return;
@@ -143,60 +143,55 @@ class ClientSession {
     }
 
     /**
-     * Attempts to switch from REPLAYING to LIVE once the DB catch-up reaches the end.
-     * Returns false if live balls overflowed the buffer during replay and another DB
-     * catch-up pass is required.
+     * Advances replay toward LIVE without EVER performing socket I/O while holding replayLock.
+     * Callers loop on DRAINED_CONTINUE and re-page Postgres on NEEDS_DB_CATCHUP.
      */
-    boolean tryFinishReplay(long replayedThroughSeq) {
+    ReplayStepResult tryFinishReplay(long replayedThroughSeq) {
         List<BufferedBall> toSend;
         synchronized (replayLock) {
             if (closed || !socket.isOpen()) {
-                return true;
+                return new ReplayStepResult(ReplayStepStatus.DONE, replayedThroughSeq);
             }
             if (dirtyDuringReplay) {
                 dirtyDuringReplay = false;
                 liveBuffer.clear();
-                return false;
+                return new ReplayStepResult(ReplayStepStatus.NEEDS_DB_CATCHUP, replayedThroughSeq);
             }
             if (liveBuffer.isEmpty()) {
                 lastEnqueuedSeq = Math.max(lastEnqueuedSeq, replayedThroughSeq);
                 buffering = false;
-                return true;
+                return new ReplayStepResult(ReplayStepStatus.DONE, replayedThroughSeq);
             }
             toSend = new ArrayList<>(liveBuffer);
             liveBuffer.clear();
-            toSend.sort(Comparator.comparingLong(BufferedBall::seq));
-
-            long cursor = replayedThroughSeq;
-            for (BufferedBall pending : toSend) {
-                if (pending.seq() > cursor) {
-                    cursor = pending.seq();
-                }
-            }
-            // Send buffered live balls under sendLock while keeping replayLock so no live ball overtakes them.
-            synchronized (sendLock) {
-                long sentCursor = replayedThroughSeq;
-                for (BufferedBall pending : toSend) {
-                    if (pending.seq() <= sentCursor) {
-                        continue;
-                    }
-                    try {
-                        if (!socket.isOpen()) {
-                            markClosedLocked(CloseStatus.NORMAL);
-                            return true;
-                        }
-                        socket.sendMessage(new TextMessage(pending.json()));
-                        sentCursor = pending.seq();
-                    } catch (IOException | IllegalStateException ex) {
-                        markClosedLocked(CloseStatus.SERVER_ERROR);
-                        return true;
-                    }
-                }
-                lastEnqueuedSeq = Math.max(lastEnqueuedSeq, sentCursor);
-            }
-            buffering = false;
-            return true;
         }
+
+        // Socket I/O happens strictly OUTSIDE replayLock so onLiveBall() never blocks on a slow client.
+        toSend.sort(Comparator.comparingLong(BufferedBall::seq));
+        long sentCursor = replayedThroughSeq;
+        synchronized (sendLock) {
+            for (BufferedBall pending : toSend) {
+                if (pending.seq() <= sentCursor) {
+                    continue;
+                }
+                if (isClosed()) {
+                    return new ReplayStepResult(ReplayStepStatus.DONE, sentCursor);
+                }
+                try {
+                    socket.sendMessage(new TextMessage(pending.json()));
+                    sentCursor = pending.seq();
+                } catch (IOException | IllegalStateException ex) {
+                    markClosedAndCloseAsync(CloseStatus.SERVER_ERROR);
+                    return new ReplayStepResult(ReplayStepStatus.DONE, sentCursor);
+                }
+            }
+        }
+        synchronized (replayLock) {
+            if (sentCursor > lastEnqueuedSeq) {
+                lastEnqueuedSeq = sentCursor;
+            }
+        }
+        return new ReplayStepResult(ReplayStepStatus.DRAINED_CONTINUE, sentCursor);
     }
 
     void enqueueText(String json) {
@@ -207,7 +202,6 @@ class ClientSession {
         boolean shouldSchedule = false;
         synchronized (replayLock) {
             if (closed || !socket.isOpen() || buffering) {
-                // Transient non-ball frames (presence, ping) are skipped while replaying to avoid blocking replay.
                 return;
             }
             if (queueSize >= maxQueue) {

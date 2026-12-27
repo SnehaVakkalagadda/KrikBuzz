@@ -47,6 +47,15 @@ class Phase1ContractTest {
 
         mockMvc.perform(head("/api/health"))
                 .andExpect(status().isOk());
+
+        long before = System.currentTimeMillis();
+        String body = mockMvc.perform(get("/api/time"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.epochMs").isNumber())
+                .andReturn().getResponse().getContentAsString();
+        long after = System.currentTimeMillis();
+        long epochMs = objectMapper.readTree(body).get("epochMs").asLong();
+        assertTrue(epochMs >= before - 1000 && epochMs <= after + 1000);
     }
 
     @Test

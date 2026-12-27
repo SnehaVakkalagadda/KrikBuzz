@@ -70,4 +70,57 @@ class ClientSessionOverflowTest {
             pool.shutdownNow();
         }
     }
+
+    @Test
+    void tryFinishReplayNeverBlocksOnLiveBallDuringSlowSocketIo() throws Exception {
+        WebSocketSession socket = mock(WebSocketSession.class);
+        AtomicBoolean open = new AtomicBoolean(true);
+        CountDownLatch sendStarted = new CountDownLatch(1);
+        CountDownLatch releaseSend = new CountDownLatch(1);
+        List<String> sent = new CopyOnWriteArrayList<>();
+
+        when(socket.isOpen()).thenAnswer(inv -> open.get());
+        doAnswer(inv -> {
+            WebSocketMessage<?> msg = inv.getArgument(0);
+            if (msg instanceof TextMessage tm) {
+                if (tm.getPayload().contains("\"seq\":2")) {
+                    sendStarted.countDown();
+                    releaseSend.await(3, TimeUnit.SECONDS);
+                }
+                sent.add(tm.getPayload());
+            }
+            return null;
+        }).when(socket).sendMessage(any());
+
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            ClientSession session = new ClientSession(socket, "demo", 10, pool, true);
+            // Queue ball 2 into liveBuffer while replaying.
+            session.onLiveBall(2, "{\"seq\":2}");
+
+            // Run tryFinishReplay on a separate thread; it will block in socket.sendMessage(ball 2).
+            var finishFuture = pool.submit(() -> session.tryFinishReplay(1));
+            assertTrue(sendStarted.await(2, TimeUnit.SECONDS));
+
+            // onLiveBall(3) MUST return immediately (< 200ms) even while tryFinishReplay is blocked in I/O!
+            long t0 = System.nanoTime();
+            session.onLiveBall(3, "{\"seq\":3}");
+            long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0);
+            assertTrue(elapsedMs < 200, "onLiveBall blocked on slow reconnecting client I/O: " + elapsedMs + "ms");
+
+            // Unblock sendMessage; first pass returns DRAINED_CONTINUE, second pass sends ball 3, third switches LIVE.
+            releaseSend.countDown();
+            var r1 = finishFuture.get(2, TimeUnit.SECONDS);
+            assertEquals(ClientSession.ReplayStepStatus.DRAINED_CONTINUE, r1.status());
+            var r2 = session.tryFinishReplay(r1.cursor());
+            assertEquals(ClientSession.ReplayStepStatus.DRAINED_CONTINUE, r2.status());
+            var r3 = session.tryFinishReplay(r2.cursor());
+            assertEquals(ClientSession.ReplayStepStatus.DONE, r3.status());
+
+            assertEquals(List.of("{\"seq\":2}", "{\"seq\":3}"), sent);
+        } finally {
+            releaseSend.countDown();
+            pool.shutdownNow();
+        }
+    }
 }
