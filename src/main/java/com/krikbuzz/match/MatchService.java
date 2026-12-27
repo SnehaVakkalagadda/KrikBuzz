@@ -113,7 +113,7 @@ public class MatchService implements ApplicationRunner {
                         : new CricketSimulatorEngine.SimulationStep(
                                 decorated, s.nextMatch(), s.overEnded(), s.completedOverNo(),
                                 s.completedOverRuns(), s.completedGameNo(), s.completedInnings(),
-                                s.inningsEnded(), s.gameEnded());
+                                s.inningsEnded(), s.gameEnded(), s.completedSnapshot());
                 boolean isLegal = !"wide".equals(finalStep.ball().extraType()) && !"no-ball".equals(finalStep.ball().extraType());
                 matchRepository.insertBall(finalStep.ball(), isLegal);
                 matchRepository.updateMatch(finalStep.nextMatch());
@@ -219,9 +219,12 @@ public class MatchService implements ApplicationRunner {
 
     private void dispatchStep(CricketSimulatorEngine.SimulationStep step) {
         BallMessage ball = step.ball();
+        MatchState.BatterStat batterStat = findBatterForStep(step);
+        Integer bRuns = batterStat == null ? null : batterStat.runs;
+        Integer bBalls = batterStat == null ? null : batterStat.balls;
         for (BallEventListener listener : listeners) {
             try {
-                listener.onBallCommitted(ball);
+                listener.onBallCommittedWithContext(ball, bRuns, bBalls);
                 if (step.overEnded()) {
                     listener.onOverCompleted(
                             ball.matchId(), step.completedGameNo(), step.completedInnings(),
@@ -241,6 +244,16 @@ public class MatchService implements ApplicationRunner {
                 log.warn("BallEventListener error for seq={}", ball.seq(), ex);
             }
         }
+    }
+
+    private MatchState.BatterStat findBatterForStep(CricketSimulatorEngine.SimulationStep step) {
+        String name = step.ball().batter();
+        if (step.completedSnapshot() != null) {
+            for (var b : step.completedSnapshot().batting()) {
+                if (name.equals(b.name)) return b;
+            }
+        }
+        return step.nextMatch().state().batters.get(name);
     }
 
     private BroadcastState broadcastStateFor(String matchId) {

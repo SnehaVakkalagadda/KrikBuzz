@@ -110,7 +110,17 @@ public class AskMatchService {
                     bowlingAsk ? "player_bowling" : "player_batting", matchedPlayer, null, null));
         }
 
-        // 3. Refuse politely if the user asks about a named person NOT in either squad.
+        // 3. Team & generic-group checks BEFORE unknown-player detection.
+        String teamName = findMentionedTeam(lower, row);
+        if (teamName != null && (lower.contains("run") || lower.contains("score") || lower.contains("make") || lower.contains("total"))) {
+            return answerTeamRuns(row, teamName);
+        }
+        if (Pattern.compile("\\b(the bowlers|bowlers)\\b").matcher(lower).find() && lower.contains("wicket")) {
+            return "The bowlers have taken " + row.wickets() + " wicket(s) in the current innings ("
+                    + row.bowlingTeam() + " bowling against " + row.battingTeam() + ").";
+        }
+
+        // 4. Refuse politely if the user asks about a named person NOT in either squad.
         String unknownName = detectUnknownPlayerName(question, lower);
         if (unknownName != null) {
             return "I couldn't find " + unknownName + " in this match between "
@@ -145,11 +155,34 @@ public class AskMatchService {
         return null;
     }
 
+    private String findMentionedTeam(String lowerQuestion, CricketSimulatorEngine.MatchRow row) {
+        if (Pattern.compile("\\b(deccan hawks|deccan|hawks)\\b").matcher(lowerQuestion).find()) {
+            return CricketTeams.TEAM_A;
+        }
+        if (Pattern.compile("\\b(coastal sharks|coastal|sharks)\\b").matcher(lowerQuestion).find()) {
+            return CricketTeams.TEAM_B;
+        }
+        return null;
+    }
+
+    private String answerTeamRuns(CricketSimulatorEngine.MatchRow row, String teamName) {
+        if (teamName.equals(row.battingTeam())) {
+            return teamName + " have scored " + row.runs() + "/" + row.wickets()
+                    + " in " + CricketRules.formatOvers(row.legalBalls()) + " overs (Game #" + row.gameNo() + ").";
+        }
+        MatchState.InningsSnapshot i1 = row.state().innings1;
+        if (i1 != null && teamName.equals(i1.battingTeam())) {
+            return teamName + " scored " + i1.runs() + "/" + i1.wickets()
+                    + " in " + i1.overs() + " overs in innings 1 (Game #" + row.gameNo() + ").";
+        }
+        return teamName + " have not batted yet in game #" + row.gameNo() + ".";
+    }
+
     private String detectUnknownPlayerName(String originalQuestion, String lower) {
         Matcher m1 = DID_PLAYER_PATTERN.matcher(lower);
         if (m1.find()) {
             String candidate = m1.group(1).trim();
-            if (!Set.of("he", "she", "they", "it", "the team", "the batter", "the bowler", "anyone", "someone").contains(candidate)) {
+            if (!Set.of("he", "she", "they", "it", "the team", "the batter", "the bowler", "the bowlers", "bowlers", "batters", "anyone", "someone").contains(candidate)) {
                 return candidate;
             }
         }

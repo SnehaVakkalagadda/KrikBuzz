@@ -75,7 +75,7 @@ See [.env.example](.env.example): `DB_URL`, `DB_USER`, `DB_PASSWORD`, `DB_SCHEMA
   ```bash
   mvn test
   ```
-  Current verified result: **37/37 tests passed** (unit, contract, concurrency, WebSocket 2,000-ball replay, lease handover, overflow, moderation, Ask, predictions recovery, summary validation).
+  Current verified result: **41/41 tests passed** (unit, contract, concurrency, WebSocket 2,000-ball replay, lease handover, overflow, moderation, Ask, predictions recovery, summary validation, final AI/team/library checks).
 - **Live contract & `since=0` check**:
   ```bash
   node scripts/check-live.mjs https://krikbuzz-live-z5bp.onrender.com

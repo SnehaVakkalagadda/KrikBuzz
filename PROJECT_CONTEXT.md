@@ -180,7 +180,7 @@ sequenceDiagram
 ---
 
 ## 9. Test Commands & REAL Measured Results (2026-12-27)
-- **Automated suite (`mvn -o test`)**: **37/37 passed** in 19.3s against embedded PostgreSQL 16.4 (offline, zero Supabase/AI calls).
+- **Automated suite (`mvn -o test`)**: **41/41 passed** in 20.2s against embedded PostgreSQL 16.4 (offline, zero Supabase/AI calls).
 - **Frontend build (`cd frontend && npm run build`)**: Passed in 527ms (`dist/assets/index-*.js` 252.05 kB / 77.50 kB gzipped).
 - **Live contract & `since=0` (`node scripts/check-live.mjs https://krikbuzz-live-z5bp.onrender.com`)**: All REST checks passed; `WS since=0` replayed `754/754` balls (`missing=0, duplicates=0, orderErrors=0`).
 - **Live 50-client, 60-second load test (`docs/LIVE_TEST_RESULTS.md`)**:

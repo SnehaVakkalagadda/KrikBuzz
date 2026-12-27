@@ -94,13 +94,26 @@ public class CommentaryService implements BallEventListener, ApplicationRunner {
     public void loadLibraryFromDb() {
         try {
             ConcurrentHashMap<String, List<String>> fresh = new ConcurrentHashMap<>();
+            List<Long> invalidIds = new ArrayList<>();
             jdbc.query(
-                    "SELECT situation, template_text FROM commentary_library",
+                    "SELECT id, situation, template_text FROM commentary_library",
                     rs -> {
-                        fresh.computeIfAbsent(rs.getString("situation"), k -> new CopyOnWriteArrayList<>())
-                                .add(rs.getString("template_text"));
+                        long id = rs.getLong("id");
+                        String situation = rs.getString("situation");
+                        String text = rs.getString("template_text");
+                        if (isValidLibraryTemplateForSituation(situation, text)) {
+                            fresh.computeIfAbsent(situation, k -> new CopyOnWriteArrayList<>()).add(text);
+                        } else {
+                            invalidIds.add(id);
+                        }
                     }
             );
+            for (Long id : invalidIds) {
+                jdbc.update("DELETE FROM commentary_library WHERE id = ?", id);
+            }
+            if (!invalidIds.isEmpty()) {
+                log.info("Deleted {} invalid/contradictory commentary library rows on startup.", invalidIds.size());
+            }
             library.clear();
             library.putAll(fresh);
             log.info("Loaded {} commentary library situations from DB.", library.size());
@@ -156,7 +169,7 @@ public class CommentaryService implements BallEventListener, ApplicationRunner {
                         continue;
                     }
                     String line = item.asText().trim();
-                    if (!isValidLibraryTemplate(line)) {
+                    if (!isValidLibraryTemplateForSituation(situation, line)) {
                         continue;
                     }
                     jdbc.update(
@@ -171,6 +184,56 @@ public class CommentaryService implements BallEventListener, ApplicationRunner {
             log.warn("Failed to parse commentary library batch: {}", ex.getMessage());
         }
         return inserted;
+    }
+
+    private static final Pattern BOUNDARY_WORD = Pattern.compile("\\b(boundary|boundaries|ropes?|fences?|into the stands|cleared)\\b");
+    private static final Pattern MAXIMUM_OR_SIX_WORD = Pattern.compile("\\b(maximum|six|sixer|sixes)\\b");
+    private static final Pattern GENERIC_FORBIDDEN_ON_NON_WICKET = Pattern.compile("\\b(duck|zero|nought|nil|wicket|holes? out|caught|bowled|lbw|stumped|run out|hit wicket)\\b");
+
+    public static boolean isValidLibraryTemplateForSituation(String situation, String line) {
+        if (!isValidLibraryTemplate(line)) {
+            return false;
+        }
+        String sit = situation == null ? "" : situation.toLowerCase(Locale.ROOT);
+        String lower = line.toLowerCase(Locale.ROOT);
+
+        // Only four and six may mention boundary/rope/fence; only six may mention maximum/sixer.
+        boolean isFour = "four".equals(sit);
+        boolean isSix = "six".equals(sit);
+        if (!isFour && !isSix && BOUNDARY_WORD.matcher(lower).find()) {
+            return false;
+        }
+        if (!isSix && MAXIMUM_OR_SIX_WORD.matcher(lower).find()) {
+            return false;
+        }
+
+        // Prevent run-count or dismissal contradictions per situation.
+        if (sit.startsWith("wicket_")) {
+            String wicketType = sit.substring("wicket_".length()).replace('_', ' ');
+            if (Pattern.compile("\\b(duck|zero|nought|nil|fifty|hundred|century)\\b").matcher(lower).find()) {
+                return false;
+            }
+            if (!CommentaryGuard.dismissalMatches(lower, wicketType)) {
+                return false;
+            }
+            return true;
+        }
+        if (GENERIC_FORBIDDEN_ON_NON_WICKET.matcher(lower).find()) {
+            return false;
+        }
+        return switch (sit) {
+            case "dot" -> !Pattern.compile("\\b(single|double|couple|triple|one|two|three|four|runs)\\b").matcher(lower).find();
+            case "one" -> !Pattern.compile("\\b(dot|double|couple|triple|two|three|four)\\b").matcher(lower).find();
+            case "two" -> !Pattern.compile("\\b(dot|single|triple|one|three|four)\\b").matcher(lower).find();
+            case "three" -> !Pattern.compile("\\b(dot|single|double|couple|one|two|four)\\b").matcher(lower).find();
+            case "four" -> !Pattern.compile("\\b(dot|single|double|triple|one|two|three)\\b").matcher(lower).find();
+            case "six" -> !Pattern.compile("\\b(dot|single|double|triple|one|two|three|four)\\b").matcher(lower).find();
+            case "wide" -> !Pattern.compile("\\b(no-ball|no ball|bye|leg-bye|leg bye|single|two|three|four)\\b").matcher(lower).find();
+            case "no_ball" -> !Pattern.compile("\\b(wide|bye|leg-bye|leg bye|four)\\b").matcher(lower).find();
+            case "bye" -> !Pattern.compile("\\b(wide|no-ball|no ball|leg-bye|leg bye|four)\\b").matcher(lower).find();
+            case "leg_bye" -> !Pattern.compile("\\b(wide|no-ball|no ball|bye)\\b").matcher(lower).find();
+            default -> true;
+        };
     }
 
     public static boolean isValidLibraryTemplate(String line) {
@@ -219,31 +282,47 @@ public class CommentaryService implements BallEventListener, ApplicationRunner {
 
     @Override
     public void onBallCommitted(BallMessage ball) {
+        onBallCommittedWithContext(ball, null, null);
+    }
+
+    @Override
+    public void onBallCommittedWithContext(BallMessage ball, Integer batterTotalRuns, Integer batterTotalBalls) {
         // Live AI upgrade ONLY for wickets and sixes when viewers are watching.
         boolean bigMoment = ball.wicket() || ball.runs() == 6;
         if (!bigMoment || hub.viewerCount(ball.matchId()) <= 0 || !llmClient.isConfigured()) {
             return;
         }
-        worker.execute(() -> upgradeWithLiveAi(ball));
+        worker.execute(() -> upgradeWithLiveAi(ball, batterTotalRuns, batterTotalBalls));
     }
 
-    private void upgradeWithLiveAi(BallMessage ball) {
+    private void upgradeWithLiveAi(BallMessage ball, Integer batterTotalRuns, Integer batterTotalBalls) {
         try {
             String system = "You are a crisp T20 cricket commentator. Reply with ONE exciting sentence under 25 words. "
-                    + "Use ONLY the exact player names and numbers provided. Do not invent stats.";
-            String user = String.format(
-                    "Batter: %s, Bowler: %s, Event: %s, Runs: %d, Score: %d/%d (%s overs), Target: %s",
-                    ball.batter(), ball.bowler(),
-                    ball.wicket() ? "WICKET (" + ball.wicketType() + ")" : "SIX",
-                    ball.runs(), ball.score().runs(), ball.score().wickets(),
-                    ball.score().overs(), ball.score().target() == null ? "none" : ball.score().target()
-            );
+                    + "Use ONLY the exact player names, dismissal type, and numbers provided. "
+                    + "NEVER call a batter out for zero/duck unless their final score is literally 0 runs. "
+                    + "Do not invent stats.";
+            String batterScorePart = (batterTotalRuns != null && batterTotalBalls != null)
+                    ? String.format("final innings score: %d runs off %d balls", batterTotalRuns, batterTotalBalls)
+                    : "innings score unavailable";
+            String user = ball.wicket()
+                    ? String.format(
+                            "Batter: %s (%s), Bowler: %s, Exact dismissal: %s, Runs off this ball: %d, Team score: %d/%d (%s overs), Target: %s",
+                            ball.batter(), batterScorePart, ball.bowler(), ball.wicketType(),
+                            ball.runs(), ball.score().runs(), ball.score().wickets(),
+                            ball.score().overs(), ball.score().target() == null ? "none" : ball.score().target()
+                    )
+                    : String.format(
+                            "Batter: %s (%s), Bowler: %s, Event: SIX, Runs off this ball: %d, Team score: %d/%d (%s overs), Target: %s",
+                            ball.batter(), batterScorePart, ball.bowler(),
+                            ball.runs(), ball.score().runs(), ball.score().wickets(),
+                            ball.score().overs(), ball.score().target() == null ? "none" : ball.score().target()
+                    );
             var generated = llmClient.generate("commentary", system, user, 5000, 600);
             if (generated.isEmpty()) {
                 return;
             }
             String line = generated.get().replaceAll("\\s+", " ").trim();
-            if (!CommentaryGuard.isSafeCommentary(line, ball)) {
+            if (!CommentaryGuard.isSafeCommentary(line, ball, batterTotalRuns, batterTotalBalls)) {
                 return;
             }
             matchRepository.updateBallCommentary(ball.matchId(), ball.seq(), line, "ai_live");

@@ -92,7 +92,7 @@ class Item5PredictionsTest {
         long userId = jdbc.queryForObject(
                 "SELECT id FROM app_users WHERE name = 'recover' ORDER BY id DESC LIMIT 1", Long.class);
         var snap = matchService.getMatch("demo");
-        int pastGame = Math.max(0, snap.gameNo() - 1);
+        int pastGame = 0; // Isolated synthetic game number that never contains simulated balls.
 
         // Insert a past-game pending prediction with balls (scored) and one without balls (void)
         jdbc.update("""
